@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "pi_beads",
+  "project_id": "9a4dda62-f392-4a24-b86b-00085d33ccd3"
+}

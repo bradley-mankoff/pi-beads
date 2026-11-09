@@ -1,0 +1,17 @@
+{
+  "name": "pi-beads",
+  "version": "0.1.0",
+  "description": "Beads in pi: bd prime in the first prompt, and lasting lessons saved with bd remember when a session ends.",
+  "license": "MIT",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
