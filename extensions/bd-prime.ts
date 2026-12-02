@@ -19,35 +19,43 @@ import { execFile } from "node:child_process";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 
 const prime = (cwd: string): Promise<string> =>
-	new Promise((resolve) =>
-		execFile("bd", ["prime"], { cwd, timeout: 10_000 }, (err, stdout) => resolve(err ? "" : stdout.trim())),
-	);
+	new Promise((resolve) => {
+		execFile("bd", ["prime"], { cwd, timeout: 10_000 }, (err, stdout) => resolve(err ? "" : stdout.trim()));
+	});
 
 const message = (content: string) => ({ customType: "bd-prime", content, display: false });
 
 // The model's context starts at the last compaction's first kept entry.
-const inContext = (branch: SessionEntry[]): boolean => {
+const inContext = (branch: Array<SessionEntry>): boolean => {
 	let start = 0;
 	branch.forEach((e, i) => {
-		if (e.type !== "compaction") return;
+		if (e.type !== "compaction") {return;}
+
 		const kept = branch.findIndex((k) => k.id === e.firstKeptEntryId);
 		start = kept >= 0 ? kept : i;
 	});
+
 	return branch.slice(start).some((e) => e.type === "custom_message" && e.customType === "bd-prime");
 };
 
 export default function bdPrime(pi: ExtensionAPI): void {
 	let done = false;
 	pi.on("before_agent_start", async (event, ctx) => {
-		if (done || event.messageType !== "user") return;
+		if (done || event.messageType !== "user") {return;}
+
 		done = true;
-		if (inContext(ctx.sessionManager.getBranch())) return;
+
+		if (inContext(ctx.sessionManager.getBranch())) {return;}
+
 		const out = await prime(ctx.cwd);
-		if (out) return { message: message(out) };
+
+		if (out) {return { message: message(out) };}
 	});
 	pi.on("session_compact", async (_event, ctx) => {
-		if (inContext(ctx.sessionManager.getBranch())) return;
+		if (inContext(ctx.sessionManager.getBranch())) {return;}
+
 		const out = await prime(ctx.cwd);
-		if (out) pi.sendMessage(message(out));
+
+		if (out) {pi.sendMessage(message(out));}
 	});
 }

@@ -24,13 +24,17 @@ import { execFile, spawn } from "node:child_process";
 import { appendFileSync, mkdtempSync, openSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { getAgentDir, type ExtensionAPI, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 
 const MODEL = "opencode-go/muse-spark-1.3-contributor:high";
+
 // Below this much conversation there is nothing a model run could find.
 const MIN_CHARS = 1500;
+
 // Long sessions keep their end, where the conclusions usually are.
 const MAX_CHARS = 150_000;
+
 // Above this many memories the capture run also tidies the list (fac-60v.20.20).
 const TIDY_AT = 15;
 
@@ -43,21 +47,28 @@ const textOf = (content: unknown): string =>
 			? content.filter((c) => c?.type === "text").map((c) => c.text).join("\n")
 			: "";
 
-const render = (messages: Message[]): string => {
-	const parts: string[] = [];
+const render = (messages: Array<Message>): string => {
+	const parts: Array<string> = [];
+
 	for (const m of messages) {
 		const text = textOf(m.content).trim();
-		if (!text) continue;
-		if (m.role === "user") parts.push(`USER: ${text}`);
-		else if (m.role === "assistant") parts.push(`ASSISTANT: ${text}`);
-		else if (m.role === "toolResult" && m.isError) parts.push(`TOOL ERROR (${m.toolName}): ${text.slice(0, 800)}`);
+
+		if (!text) {continue;}
+
+		if (m.role === "user") {parts.push(`USER: ${text}`);}
+		else if (m.role === "assistant") {parts.push(`ASSISTANT: ${text}`);}
+		else if (m.role === "toolResult" && m.isError) {parts.push(`TOOL ERROR (${m.toolName}): ${text.slice(0, 800)}`);}
 	}
+
 	const all = parts.join("\n\n");
+
 	return all.length > MAX_CHARS ? all.slice(-MAX_CHARS) : all;
 };
 
 const inBeadsRepo = (cwd: string): Promise<boolean> =>
-	new Promise((resolve) => execFile("bd", ["where"], { cwd, timeout: 3000 }, (err) => resolve(!err)));
+	new Promise((resolve) => {
+		execFile("bd", ["where"], { cwd, timeout: 3000 }, (err) => resolve(!err));
+	});
 
 const prompt = (file: string, why: string) => `You keep the lasting lessons of a pi session in this repo's Beads memory. Part of the session's conversation (${why}) is in ${file}: user and assistant text, and tool errors. Today is ${new Date().toISOString().slice(0, 10)}.
 
@@ -69,9 +80,11 @@ const prompt = (file: string, why: string) => `You keep the lasting lessons of a
 
 Change nothing else: no files, no issues. End by listing each memory you added, updated or forgot, one per line with its key and, for an update or a forget, the reason and the old text; or the words "nothing saved".`;
 
-const launch = (cwd: string, messages: Message[], why: string): void => {
+const launch = (cwd: string, messages: Array<Message>, why: string): void => {
 	const transcript = render(messages);
-	if (transcript.length < MIN_CHARS) return;
+
+	if (transcript.length < MIN_CHARS) {return;}
+
 	const file = join(mkdtempSync(join(tmpdir(), "bd-capture-")), "conversation.md");
 	writeFileSync(file, transcript);
 	const logPath = join(getAgentDir(), "bd-capture.log");
@@ -84,26 +97,31 @@ const launch = (cwd: string, messages: Message[], why: string): void => {
 };
 
 // The branch after the last capture marker, so nothing is saved twice.
-const uncaptured = (branch: SessionEntry[]): Message[] => {
+const uncaptured = (branch: Array<SessionEntry>): Array<Message> => {
 	let start = 0;
 	branch.forEach((e, i) => {
-		if (e.type !== "custom" || e.customType !== "bd-capture") return;
+		if (e.type !== "custom" || e.customType !== "bd-capture") {return;}
+
 		const through = branch.findIndex((k) => k.id === (e.data as { through?: string })?.through);
 		start = Math.max(start, through >= 0 ? through + 1 : i + 1);
 	});
+
 	return branch.slice(start).flatMap((e) => (e.type === "message" ? [e.message as Message] : []));
 };
 
 export default function bdCapture(pi: ExtensionAPI): void {
 	pi.on("session_before_compact", async (event, ctx) => {
-		if (!(await inBeadsRepo(ctx.cwd))) return;
-		launch(ctx.cwd, event.preparation.messagesToSummarize as Message[], "before compaction");
+		if (!(await inBeadsRepo(ctx.cwd))) {return;}
+
+		launch(ctx.cwd, event.preparation.messagesToSummarize, "before compaction");
 		const branch = ctx.sessionManager.getBranch();
 		const kept = branch.findIndex((e) => e.id === event.preparation.firstKeptEntryId);
-		if (kept > 0) pi.appendEntry("bd-capture", { through: branch[kept - 1].id });
+
+		if (kept > 0) {pi.appendEntry("bd-capture", { through: branch[kept - 1].id });}
 	});
 	pi.on("session_shutdown", async (event, ctx) => {
-		if (event.reason === "reload" || !(await inBeadsRepo(ctx.cwd))) return;
+		if (event.reason === "reload" || !(await inBeadsRepo(ctx.cwd))) {return;}
+
 		launch(ctx.cwd, uncaptured(ctx.sessionManager.getBranch()), `session end: ${event.reason}`);
 	});
 }
