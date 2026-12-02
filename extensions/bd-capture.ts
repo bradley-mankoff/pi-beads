@@ -25,7 +25,7 @@ import { appendFileSync, mkdtempSync, openSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 
 const MODEL = "opencode-go/muse-spark-1.3-contributor:high";
 
@@ -38,19 +38,24 @@ const MAX_CHARS = 150_000;
 // Above this many memories the capture run also tidies the list (fac-60v.20.20).
 const TIDY_AT = 15;
 
-type Message = { role?: string; content?: unknown; toolName?: string; isError?: boolean };
+// Session messages through pi's own types: a session message entry's message is pi's
+// AgentMessage, and the transcript below is its user, assistant and tool-result members.
+type AgentMessage = SessionMessageEntry["message"];
 
-const textOf = (content: unknown): string =>
-	typeof content === "string"
-		? content
-		: Array.isArray(content)
-			? content.filter((c) => c?.type === "text").map((c) => c.text).join("\n")
-			: "";
+type TranscriptMessage = Extract<AgentMessage, { role: "user" | "assistant" | "toolResult" }>;
 
-const render = (messages: Array<Message>): string => {
+const textOf = (content: TranscriptMessage["content"]): string => {
+	if (!Array.isArray(content)) {return content;}
+
+	return content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+};
+
+const render = (messages: Array<AgentMessage>): string => {
 	const parts: Array<string> = [];
 
 	for (const m of messages) {
+		if (m.role !== "user" && m.role !== "assistant" && m.role !== "toolResult") {continue;}
+
 		const text = textOf(m.content).trim();
 
 		if (!text) {continue;}
@@ -80,7 +85,7 @@ const prompt = (file: string, why: string) => `You keep the lasting lessons of a
 
 Change nothing else: no files, no issues. End by listing each memory you added, updated or forgot, one per line with its key and, for an update or a forget, the reason and the old text; or the words "nothing saved".`;
 
-const launch = (cwd: string, messages: Array<Message>, why: string): void => {
+const launch = (cwd: string, messages: Array<AgentMessage>, why: string): void => {
 	const transcript = render(messages);
 
 	if (transcript.length < MIN_CHARS) {return;}
@@ -96,17 +101,27 @@ const launch = (cwd: string, messages: Array<Message>, why: string): void => {
 	spawn(process.execPath, args, { cwd, detached: true, stdio: ["ignore", log, log] }).unref();
 };
 
+// The capture marker's data holds the id of the last captured entry.
+const hasThroughId = (data: unknown): data is { through: string } => {
+	if (data === null || typeof data !== "object") {return false;}
+
+	if (!("through" in data)) {return false;}
+
+	return typeof data.through === "string";
+};
+
 // The branch after the last capture marker, so nothing is saved twice.
-const uncaptured = (branch: Array<SessionEntry>): Array<Message> => {
+const uncaptured = (branch: Array<SessionEntry>): Array<AgentMessage> => {
 	let start = 0;
 	branch.forEach((e, i) => {
 		if (e.type !== "custom" || e.customType !== "bd-capture") {return;}
 
-		const through = branch.findIndex((k) => k.id === (e.data as { through?: string })?.through);
+		const marker = hasThroughId(e.data) ? e.data : undefined;
+		const through = branch.findIndex((k) => k.id === marker?.through);
 		start = Math.max(start, through >= 0 ? through + 1 : i + 1);
 	});
 
-	return branch.slice(start).flatMap((e) => (e.type === "message" ? [e.message as Message] : []));
+	return branch.slice(start).flatMap((e) => (e.type === "message" ? [e.message] : []));
 };
 
 export default function bdCapture(pi: ExtensionAPI): void {
