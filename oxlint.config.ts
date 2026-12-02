@@ -19,7 +19,8 @@ export default defineConfig({
   ],
   rules: {
     'anti-slop/no-module-mocking': 'error',
-    'anti-slop/no-runtime-typeof': 'error',
+    // Schema-free project: typeof probes stay inside `data is T` type guards at the I/O boundary.
+    'anti-slop/no-runtime-typeof': ['error', { allowInTypeGuards: true }],
     'anti-slop/no-shape-in-symbol-names': 'error',
     'anti-slop/no-unknown-parameters': 'error',
     'anti-slop/require-readable-spacing': 'error',
