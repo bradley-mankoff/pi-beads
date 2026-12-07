@@ -14,11 +14,10 @@
  * same part twice. Outside a Beads repo it does nothing.
  *
  * Once the repo holds more than TIDY_AT memories, the same run also merges duplicates,
- * rewrites superseded entries and forgets stale ones, OpenClaw's dreaming idea for
- * Beads, listing each change with its reason and old text in the log so any of it can
- * be restored. OpenClaw's session-memory hook and pre-compaction flush do the capture
- * part for OpenClaw sessions; pi has neither. Judging what is worth keeping is left to the model;
- * deduplication too, since it reads `bd memories` first.
+ * rewrites superseded entries and forgets stale ones (an idea taken from OpenClaw's
+ * "dreaming"), listing each change with its reason and old text in the log so any of it
+ * can be restored. Judging what is worth keeping is left to the model; deduplication
+ * too, since it reads `bd memories` first.
  */
 import { execFile, spawn } from "node:child_process";
 import { appendFileSync, mkdtempSync, openSync, writeFileSync } from "node:fs";
