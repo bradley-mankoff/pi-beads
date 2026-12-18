@@ -143,15 +143,31 @@ const closeLog = (handle: number | undefined): void => {
 	}
 };
 
-const launch = async (cwd: string, messages: Array<AgentMessage>, why: string): Promise<boolean> => {
+// What a caller needs to know about a capture attempt: a run started, there was
+// too little to capture, or it failed. The caller decides the marker from this
+// alone and never re-derives the too-short test itself.
+type LaunchOutcome = "started" | "tooShort" | "failed";
+
+const launch = async (cwd: string, messages: Array<AgentMessage>, why: string): Promise<LaunchOutcome> => {
 	removeStaleCaptureFolders();
 
 	const transcript = render(messages);
 
-	if (transcript.length < MIN_CHARS) {return false;}
+	if (transcript.length < MIN_CHARS) {return "tooShort";}
 
 	let folder: string | undefined;
 	let log: number | undefined;
+
+	// The one failure path: close the log handle, remove the capture folder, and
+	// note the failure, in this order, from both the spawn error handler and the
+	// catch block below.
+	const fail = (message: string): LaunchOutcome => {
+		closeLog(log);
+		removeCaptureFolder(folder);
+		noteCaptureFailure(cwd, why, message);
+
+		return "failed";
+	};
 
 	try {
 		folder = mkdtempSync(join(tmpdir(), "bd-capture-"));
@@ -173,7 +189,7 @@ const launch = async (cwd: string, messages: Array<AgentMessage>, why: string): 
 		// spawn() reports a failure to start (a full process table, say) as an "error"
 		// event on a later tick, not as a throw, so the run is settled by the child's
 		// own events: started on "spawn", failed on "error".
-		return await new Promise<boolean>((resolve) => {
+		return await new Promise<LaunchOutcome>((resolve) => {
 			let settled = false;
 
 			child.on("spawn", () => {
@@ -182,24 +198,17 @@ const launch = async (cwd: string, messages: Array<AgentMessage>, why: string): 
 				settled = true;
 				closeLog(log);
 				child.unref();
-				resolve(true);
+				resolve("started");
 			});
 			child.on("error", (error) => {
 				if (settled) {return;}
 
 				settled = true;
-				closeLog(log);
-				removeCaptureFolder(folder);
-				noteCaptureFailure(cwd, why, error.message);
-				resolve(false);
+				resolve(fail(error.message));
 			});
 		});
 	} catch (error) {
-		closeLog(log);
-		removeCaptureFolder(folder);
-		noteCaptureFailure(cwd, why, error instanceof Error ? error.message : String(error));
-
-		return false;
+		return fail(error instanceof Error ? error.message : String(error));
 	}
 };
 
@@ -230,14 +239,13 @@ export default function bdCapture(pi: ExtensionAPI): void {
 	pi.on("session_before_compact", async (event, ctx) => {
 		if (!(await inBeadsRepo(ctx.cwd))) {return;}
 
-		const started = await launch(ctx.cwd, event.preparation.messagesToSummarize, "before compaction");
+		const outcome = await launch(ctx.cwd, event.preparation.messagesToSummarize, "before compaction");
 		const branch = ctx.sessionManager.getBranch();
 		const kept = branch.findIndex((e) => e.id === event.preparation.firstKeptEntryId);
-		const tooShort = !started && render(event.preparation.messagesToSummarize).length < MIN_CHARS;
 
 		// A failed capture appends no marker, so the next capture (at shutdown)
 		// retries the same messages instead of skipping them.
-		if (kept > 0 && (started || tooShort)) {pi.appendEntry("bd-capture", { through: branch[kept - 1].id });}
+		if (kept > 0 && (outcome === "started" || outcome === "tooShort")) {pi.appendEntry("bd-capture", { through: branch[kept - 1].id });}
 	});
 	pi.on("session_shutdown", async (event, ctx) => {
 		if (event.reason === "reload" || !(await inBeadsRepo(ctx.cwd))) {return;}
