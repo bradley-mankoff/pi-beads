@@ -6,12 +6,12 @@
  *
  * When the session ends (quit, a signal from a closed pane, /new, /resume) and before
  * compaction summarises older messages away, it writes the not-yet-captured part of
- * the conversation (user and assistant text, and tool errors) to a temporary file and
+ * the conversation (user and assistant text, and tool errors) to a temporary folder and
  * starts a detached pi run on Muse Spark at high that saves only lasting lessons, or
- * nothing. It never delays the session: the run happens in the background, and its
- * output goes to bd-capture.log in pi's agent folder for review. A marker entry in the
- * session records how far capture has got, so compaction and shutdown do not save the
- * same part twice. Outside a Beads repo it does nothing.
+ * nothing. The folder is removed when that run ends. It never delays the session: the run
+ * happens in the background, and its output goes to bd-capture.log in pi's agent folder
+ * for review. A marker entry in the session records how far capture has got, so compaction
+ * and shutdown do not save the same part twice. Outside a Beads repo it does nothing.
  *
  * Once the repo holds more than TIDY_AT memories, the same run also merges duplicates,
  * rewrites superseded entries and forgets stale ones (an idea taken from OpenClaw's
@@ -20,7 +20,7 @@
  * too, since it reads `bd memories` first.
  */
 import { execFile, spawn } from "node:child_process";
-import { appendFileSync, mkdtempSync, openSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdtempSync, openSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -36,6 +36,9 @@ const MAX_CHARS = 150_000;
 
 // Above this many memories the capture run also tidies the list (fac-60v.20.20).
 const TIDY_AT = 15;
+
+// Capture folders left behind by a crashed run are removed once they are this old.
+const STALE_CAPTURE_MS = 24 * 60 * 60 * 1000;
 
 // Session messages through pi's own types: a session message entry's message is pi's
 // AgentMessage, and the transcript below is its user, assistant and tool-result members.
@@ -84,20 +87,120 @@ const prompt = (file: string, why: string) => `You keep the lasting lessons of a
 
 Change nothing else: no files, no issues. End by listing each memory you added, updated or forgot, one per line with its key and, for an update or a forget, the reason and the old text; or the words "nothing saved".`;
 
-const launch = (cwd: string, messages: Array<AgentMessage>, why: string): void => {
+const removeCaptureFolder = (folder: string | undefined): void => {
+	if (folder === undefined) {return;}
+
+	try {
+		rmSync(folder, { recursive: true, force: true });
+	} catch {
+		// Removing the folder is best effort too.
+	}
+};
+
+const removeStaleCaptureFolders = (): void => {
+	try {
+		const cutoff = Date.now() - STALE_CAPTURE_MS;
+		const dir = tmpdir();
+
+		for (const name of readdirSync(dir)) {
+			if (!name.startsWith("bd-capture-")) {continue;}
+
+			const folder = join(dir, name);
+
+			try {
+				const info = statSync(folder);
+
+				if (info.isDirectory() && info.mtimeMs < cutoff) {removeCaptureFolder(folder);}
+			} catch {
+				// A folder that cannot be read must not stop the rest.
+			}
+		}
+	} catch {
+		// Leftover cleanup is best effort: failing here never blocks a capture.
+	}
+};
+
+const captureLogPath = (): string => join(getAgentDir(), "bd-capture.log");
+
+const noteCaptureFailure = (cwd: string, why: string, message: string): void => {
+	try {
+		const logFile = captureLogPath();
+		const clean = message.replaceAll(/\s*\n\s*/g, " ");
+		appendFileSync(logFile, `\n== ${new Date().toISOString()} ${cwd} (${why}) capture failed: ${clean}\n`);
+	} catch {
+		// The log itself cannot be written (a full disk, say): drop the line
+		// silently rather than log to the console and draw over pi's screen.
+	}
+};
+
+const closeLog = (handle: number | undefined): void => {
+	if (handle === undefined) {return;}
+
+	try {
+		closeSync(handle);
+	} catch {
+		// Closing our copy of the log handle is best effort: the child keeps its own.
+	}
+};
+
+const launch = async (cwd: string, messages: Array<AgentMessage>, why: string): Promise<boolean> => {
+	removeStaleCaptureFolders();
+
 	const transcript = render(messages);
 
-	if (transcript.length < MIN_CHARS) {return;}
+	if (transcript.length < MIN_CHARS) {return false;}
 
-	const file = join(mkdtempSync(join(tmpdir(), "bd-capture-")), "conversation.md");
-	writeFileSync(file, transcript);
-	const logPath = join(getAgentDir(), "bd-capture.log");
-	appendFileSync(logPath, `\n== ${new Date().toISOString()} ${cwd} (${why}, ${transcript.length} chars)\n`);
-	const log = openSync(logPath, "a");
-	// The same pi that runs this session, with no extensions (so no capture of the
-	// capture) and only the tools bd needs.
-	const args = [process.argv[1], "-ne", "-ns", "-p", "--no-session", "--model", MODEL, "--tools", "bash,read", prompt(file, why)];
-	spawn(process.execPath, args, { cwd, detached: true, stdio: ["ignore", log, log] }).unref();
+	let folder: string | undefined;
+	let log: number | undefined;
+
+	try {
+		folder = mkdtempSync(join(tmpdir(), "bd-capture-"));
+		const file = join(folder, "conversation.md");
+		writeFileSync(file, transcript);
+		const logPath = captureLogPath();
+		appendFileSync(logPath, `\n== ${new Date().toISOString()} ${cwd} (${why}, ${transcript.length} chars)\n`);
+		log = openSync(logPath, "a");
+		// The same pi that runs this session, with no extensions (so no capture of the
+		// capture) and only the tools bd needs.
+		const args = [process.argv[1], "-ne", "-ns", "-p", "--no-session", "--model", MODEL, "--tools", "bash,read", prompt(file, why)];
+
+		// A detached /bin/sh runs the pi command and then removes the folder, so the folder is
+		// gone when the run ends even if this session has already quit. The folder and
+		// the pi command go in as positional parameters ("$@"), never interpolated into
+		// the script, so the prompt text needs no shell quoting.
+		const child = spawn("/bin/sh", ["-c", 'folder=$1; shift; "$@"; /bin/rm -rf -- "$folder"', "sh", folder, process.execPath, ...args], { cwd, detached: true, stdio: ["ignore", log, log] });
+
+		// spawn() reports a failure to start (a full process table, say) as an "error"
+		// event on a later tick, not as a throw, so the run is settled by the child's
+		// own events: started on "spawn", failed on "error".
+		return await new Promise<boolean>((resolve) => {
+			let settled = false;
+
+			child.on("spawn", () => {
+				if (settled) {return;}
+
+				settled = true;
+				closeLog(log);
+				child.unref();
+				resolve(true);
+			});
+			child.on("error", (error) => {
+				if (settled) {return;}
+
+				settled = true;
+				closeLog(log);
+				removeCaptureFolder(folder);
+				noteCaptureFailure(cwd, why, error.message);
+				resolve(false);
+			});
+		});
+	} catch (error) {
+		closeLog(log);
+		removeCaptureFolder(folder);
+		noteCaptureFailure(cwd, why, error instanceof Error ? error.message : String(error));
+
+		return false;
+	}
 };
 
 // The capture marker's data holds the id of the last captured entry.
@@ -127,15 +230,18 @@ export default function bdCapture(pi: ExtensionAPI): void {
 	pi.on("session_before_compact", async (event, ctx) => {
 		if (!(await inBeadsRepo(ctx.cwd))) {return;}
 
-		launch(ctx.cwd, event.preparation.messagesToSummarize, "before compaction");
+		const started = await launch(ctx.cwd, event.preparation.messagesToSummarize, "before compaction");
 		const branch = ctx.sessionManager.getBranch();
 		const kept = branch.findIndex((e) => e.id === event.preparation.firstKeptEntryId);
+		const tooShort = !started && render(event.preparation.messagesToSummarize).length < MIN_CHARS;
 
-		if (kept > 0) {pi.appendEntry("bd-capture", { through: branch[kept - 1].id });}
+		// A failed capture appends no marker, so the next capture (at shutdown)
+		// retries the same messages instead of skipping them.
+		if (kept > 0 && (started || tooShort)) {pi.appendEntry("bd-capture", { through: branch[kept - 1].id });}
 	});
 	pi.on("session_shutdown", async (event, ctx) => {
 		if (event.reason === "reload" || !(await inBeadsRepo(ctx.cwd))) {return;}
 
-		launch(ctx.cwd, uncaptured(ctx.sessionManager.getBranch()), `session end: ${event.reason}`);
+		await launch(ctx.cwd, uncaptured(ctx.sessionManager.getBranch()), `session end: ${event.reason}`);
 	});
 }
