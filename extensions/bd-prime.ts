@@ -17,14 +17,19 @@
  * nothing (outside a Beads repo) injects nothing and does not fall back.
  *
  * The two injection kinds are told apart by their customType: memory-bearing injections
- * are "bd-prime" (the type sessions already hold) and workflow-only fallbacks are
+ * are "bd-prime" (the type sessions already hold) and workflow-only injections are
  * "bd-prime-workflow-only". A memory-bearing injection in context blocks the session-start
  * injection, so a resumed session still holding one gets no second injection. A
  * workflow-only injection in context does not block it, so a resumed session holding only
  * workflow text still receives its one capped injection.
  *
- * Compaction summarises the message away, so it is added again after each compaction,
- * as Claude Code's hook did; mid-run it arrives with the next model call.
+ * After a compaction it runs `bd prime --no-memories` and sends that workflow-only
+ * output as a hidden message, never the capped form, so saved memories enter a session
+ * once, at its start, and never again in that session, even when compaction summarised
+ * the session-start injection away; mid-run it arrives with the next model call. The
+ * workflow-only kind joins the memory-bearing one in blocking that post-compaction
+ * injection: either kind still in context (not summarised away) blocks a duplicate,
+ * and a failing workflow-only call injects nothing and raises no error.
  *
  * It takes the place of Claude Code's SessionStart hook in each repo's
  * .claude/settings.json, deleted with the Claude Code sunset (fac-60v.26). An instruction
@@ -51,7 +56,7 @@ const prime = (cwd: string, flags: Array<string> = []): Promise<string | null> =
 const message = (content: string, customType: InjectionKind) => ({ customType, content, display: false });
 
 // The model's context starts at the last compaction's first kept entry.
-const inContext = (branch: Array<SessionEntry>, customType: InjectionKind): boolean => {
+const inContext = (branch: Array<SessionEntry>, customTypes: ReadonlyArray<InjectionKind>): boolean => {
 	let start = 0;
 	branch.forEach((e, i) => {
 		if (e.type !== "compaction") {return;}
@@ -62,7 +67,14 @@ const inContext = (branch: Array<SessionEntry>, customType: InjectionKind): bool
 
 	return branch
 		.slice(start)
-		.some((e) => e.type === "custom_message" && e.customType === customType);
+		.some((e) => e.type === "custom_message" && customTypes.some((customType) => customType === e.customType));
+};
+
+// The workflow text alone, as a workflow-only message; a failed or empty call gives undefined.
+const primeWorkflowOnly = async (cwd: string) => {
+	const workflow = await prime(cwd, ["--no-memories"]);
+
+	return workflow ? message(workflow, WORKFLOW_ONLY) : undefined;
 };
 
 // At session start: the capped call, falling back to workflow-only when it fails.
@@ -71,11 +83,7 @@ const primeAtSessionStart = async (cwd: string) => {
 
 	if (capped) {return message(capped, MEMORY_BEARING);}
 
-	if (capped === null) {
-		const workflow = await prime(cwd, ["--no-memories"]);
-
-		return workflow ? message(workflow, WORKFLOW_ONLY) : undefined;
-	}
+	if (capped === null) {return primeWorkflowOnly(cwd);}
 };
 
 export default function bdPrime(pi: ExtensionAPI): void {
@@ -85,18 +93,19 @@ export default function bdPrime(pi: ExtensionAPI): void {
 
 		done = true;
 
-		if (inContext(ctx.sessionManager.getBranch(), MEMORY_BEARING)) {return;}
+		if (inContext(ctx.sessionManager.getBranch(), [MEMORY_BEARING])) {return;}
 
 		const injection = await primeAtSessionStart(ctx.cwd);
 
 		if (injection) {return { message: injection };}
 	});
-	// Still the bare form here; workflow-only after compaction is pi-beads-7ba.2.2.
 	pi.on("session_compact", async (_event, ctx) => {
-		if (inContext(ctx.sessionManager.getBranch(), MEMORY_BEARING)) {return;}
+		const branch = ctx.sessionManager.getBranch();
 
-		const out = await prime(ctx.cwd);
+		if (inContext(branch, [MEMORY_BEARING, WORKFLOW_ONLY])) {return;}
 
-		if (out) {pi.sendMessage(message(out, MEMORY_BEARING));}
+		const injection = await primeWorkflowOnly(ctx.cwd);
+
+		if (injection) {pi.sendMessage(injection);}
 	});
 }
