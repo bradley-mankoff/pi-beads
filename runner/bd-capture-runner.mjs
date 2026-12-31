@@ -15,7 +15,8 @@
  *
  * Only one runner works at a time for each agent folder: a lock file holding
  * the working runner's pid keeps launched duplicates out, and a lock whose
- * pid is gone is taken over. The runner works through the kept conversations
+ * pid is gone, or whose pid now names a program that is not a runner, is
+ * taken over. The runner works through the kept conversations
  * one at a time, never-tried first (oldest captured first), then the one
  * tried longest ago. A successful run removes the conversation. A failed run
  * updates its record (first failure kept, last try, last error) and the
@@ -25,10 +26,11 @@
  * that is gone too the conversation is removed and the log says so. Each
  * run's output goes to bd-capture.log in the agent folder, as before.
  */
-import { spawn } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { appendFileSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { hasAnyCaptureModel, hasOpenCodeGoSignIn, isDirectory, loadKeptConversations, museAddonDir, waitingDir } from "../bd-capture-shared.mjs";
 
 // A run that has not ended within this limit is stopped and counts as failed.
@@ -39,11 +41,22 @@ const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000;
 // stops them); a run still going after this grace is sent SIGKILL.
 const TERM_GRACE_MS = 1000;
 
+// After pi exits, its output pipes can still be held open by a command it
+// left behind, and `close` waits for every holder. Settle this long after
+// the exit if the pipes have not closed by then, giving output pi already
+// wrote time to arrive first; a command that never ends must not hold the
+// runner past its time limit.
+const EXIT_SETTLE_MS = 250;
+
 // Above this many memories a capture run also tidies the list (fac-60v.20.20).
 const TIDY_AT = 15;
 
 // Failures in a row that stop this launch until the next one.
 const STOP_AFTER_FAILURES = 2;
+
+// A failed run's last printed line is kept to this many characters in the
+// record, beside the model's name, so a later warning can say why it failed.
+const LAST_LINE_MAX_CHARS = 300;
 
 const promptFor = (file, why) => `You keep the lasting lessons of a pi session in this repo's Beads memory. Part of the session's conversation (${why}) is in ${file}: user and assistant text, and tool errors. Today is ${new Date().toISOString().slice(0, 10)}.
 
@@ -128,13 +141,74 @@ const pidAlive = (pid) => {
 	}
 };
 
+// This program's own file name, as it appears in a runner's command line.
+const RUNNER_NAME = basename(import.meta.filename);
+
+// Whether the lock's pid still names a runner. Its command line, read from
+// /proc on Linux and from `ps -ww -o command=` where there is no /proc
+// (macOS), proves it one of two ways: a node process whose script argument
+// is this runner program, or a command line where this runner's file name
+// is immediately followed by --agent-dir (the way the extension launches
+// it, which also reads right when a path contains spaces and ps joins the
+// arguments). Merely mentioning the runner's file name -- an editor with it
+// open, say -- is neither. The agent folder's own spelling is never
+// compared: the same folder spelled with a trailing slash, through a
+// symlink, or where ps escapes a non-ASCII letter in a non-UTF-8 locale
+// must still read as the working runner it is, never as a stranger whose
+// lock a second launch may take. True or false when a command line could
+// be read (an empty one is no runner), and null when none could: the caller
+// then treats the lock as held, so a holder that cannot be read never lets
+// two runners run at once, while a pid the system has since given to
+// another program (a sleep, say) is stale and is taken over. A runner for
+// another agent folder also answers to the proof and holds this folder's
+// lock only until it ends, never forever.
+const holderIsRunner = (pid) => {
+	let command = null;
+	let tokens = null;
+
+	try {
+		const raw = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+
+		tokens = raw.split("\0");
+		command = tokens.join(" ");
+	} catch {
+		// -ww keeps ps from cutting a long command line short before the
+		// runner's file name, however narrow a terminal it inherits.
+		const ps = spawnSync("ps", ["-ww", "-p", String(pid), "-o", "command="], { encoding: "utf8", timeout: 2000 });
+
+		if (ps.status === 0 && typeof ps.stdout === "string") {
+			command = ps.stdout.trim();
+			tokens = command.split(/\s+/).filter((token) => token !== "");
+		}
+	}
+
+	if (command === null || tokens === null) {return pidAlive(pid) ? null : false;}
+
+	const first = tokens[0] ?? "";
+	const scriptParts = [];
+
+	for (const token of tokens.slice(1)) {
+		if (token.startsWith("-")) {break;}
+
+		scriptParts.push(token);
+	}
+
+	const firstName = basename(first);
+	const isNode = firstName === "node" || firstName === "nodejs";
+	const runsThisRunner = isNode && basename(scriptParts.join(" ")) === RUNNER_NAME;
+	const launchedWithAgentDir = command.includes(`${RUNNER_NAME} --agent-dir `);
+
+	return runsThisRunner || launchedWithAgentDir;
+};
+
 const sleepMs = (ms) =>
 	new Promise((resolve) => {
 		setTimeout(resolve, ms);
 	});
 
 // Takes the lock for this agent folder, or reports that another runner holds
-// it. A lock left by a runner that is gone is removed and taken over. The
+// it. A lock left by a runner that is gone, or naming a live program that is
+// not a runner, is removed and taken over. The
 // holder writes its pid to a private temporary file, then links it into
 // place: link creates the lock atomically, so the lock file is never seen
 // empty or half-written. (A rival still waits briefly for a pid on a lock
@@ -170,14 +244,18 @@ const acquireLock = async (agentDir) => {
 			owner = readLockPid(lockPath);
 		}
 
-		// Pid 1 is the system's init, never a runner: a lock naming it is left
-		// over from a runner the system stopped mid-work, however alive pid 1 is.
-		if (owner !== null && owner !== 1 && owner !== process.pid && pidAlive(owner)) {return false;}
+		// A live pid alone does not hold the lock: after a restart the system
+		// may have given a dead runner's pid to another program, however alive
+		// that program is. Only a pid that still names a runner, or one whose
+		// command line could not be read, keeps a rival out.
+		if (owner !== null && owner !== process.pid && pidAlive(owner) && holderIsRunner(owner) !== false) {return false;}
 
 		// Take the stale lock over by renaming it aside, then linking ours into
 		// the free slot. Renaming is atomic, so only one taker moves any given
-		// lock; the moved file is checked against the owner seen above, and
-		// put back by link when it turns out to be a newer runner's lock.
+		// lock; the moved file is checked against the owner seen above (and
+		// that pid checked again, in case the system gave it to a runner in
+		// between), and put back by link when it turns out to be a newer
+		// runner's lock.
 		const stalePath = `${lockPath}.stale-${process.pid}`;
 
 		try {
@@ -186,7 +264,12 @@ const acquireLock = async (agentDir) => {
 			continue;
 		}
 
-		if (readLockPid(stalePath) !== owner) {
+		const movedOwner = readLockPid(stalePath);
+
+		// Our own pid in the moved lock is the stale lock naming this very
+		// runner (the system gave a dead runner's number to this launch): it
+		// is not a rival holding the lock, however runner-like we look.
+		if (movedOwner !== owner || (movedOwner !== null && movedOwner !== process.pid && holderIsRunner(movedOwner) === true)) {
 			try {
 				linkSync(stalePath, lockPath);
 			} catch {
@@ -297,12 +380,14 @@ const closeLog = (handle) => {
 	try {
 		closeSync(handle);
 	} catch {
-		// Closing our copy of the log handle is best effort: the child keeps its own.
+		// Closing the log handle is best effort: the run is over either way.
 	}
 };
 
 // One model run on one conversation, in the session's folder (or the project's
 // main folder when that is gone). Exit 0 is saved; anything else is failed.
+// The run's output goes to the log as before, and its last non-empty line is
+// kept for the failure record.
 const runPiOnce = async (config, model, cwd, promptText) => {
 	// The backup loads the Muse add-on explicitly, since -ne leaves installed
 	// extensions (and so this provider) out, and passes no training setting:
@@ -324,6 +409,45 @@ const runPiOnce = async (config, model, cwd, promptText) => {
 		let child;
 
 		const timers = [];
+		const decoders = { stderr: new StringDecoder("utf8"), stdout: new StringDecoder("utf8") };
+		const partials = { stderr: "", stdout: "" };
+
+		let lastLine = null;
+
+		const noteLine = (line) => {
+			const trimmed = line.trim();
+
+			if (trimmed) {lastLine = trimmed.slice(0, LAST_LINE_MAX_CHARS);}
+		};
+
+		const feed = (stream, chunk) => {
+			if (log !== undefined) {
+				try {
+					writeSync(log, chunk);
+				} catch {
+					// The log cannot be written: the line is still captured for
+					// the record below, and the run goes on.
+				}
+			}
+
+			const lines = (partials[stream] + decoders[stream].write(chunk)).split("\n");
+
+			partials[stream] = lines.pop() ?? "";
+
+			for (const line of lines) {
+				noteLine(line);
+			}
+		};
+
+		// The last non-empty line printed, counting a final line with no newline
+		// at the end of either stream; stderr is read last, so an unterminated
+		// error line wins over unterminated progress on stdout.
+		const lastPrintedLine = () => {
+			noteLine(partials.stdout + decoders.stdout.end());
+			noteLine(partials.stderr + decoders.stderr.end());
+
+			return lastLine;
+		};
 
 		const timer = setTimeout(() => {
 			timedOut = true;
@@ -351,26 +475,50 @@ const runPiOnce = async (config, model, cwd, promptText) => {
 		};
 
 		try {
-			child = spawn(config.piNode, [config.piEntry, ...args], { cwd, stdio: ["ignore", log ?? "ignore", log ?? "ignore"] });
+			child = spawn(config.piNode, [config.piEntry, ...args], { cwd, stdio: ["ignore", "pipe", "pipe"] });
 		} catch (error) {
 			settle({ error: `${model} failed to start: ${error instanceof Error ? error.message : String(error)}`, ok: false });
 
 			return;
 		}
 
+		child.stdout?.on("data", (chunk) => {
+			feed("stdout", chunk);
+		});
+		child.stderr?.on("data", (chunk) => {
+			feed("stderr", chunk);
+		});
 		child.on("error", (error) => {
 			settle({ error: `${model} failed to start: ${error.message}`, ok: false });
 		});
-		child.on("close", (code, signal) => {
+
+		const settleRun = (code, signal) => {
+			const printed = lastPrintedLine();
+			const suffix = printed === null ? "" : `: ${printed}`;
+
 			if (code === 0) {
 				settle({ ok: true });
 			} else if (timedOut) {
-				settle({ error: `${model} timed out after ${config.timeoutMs} ms`, ok: false });
+				settle({ error: `${model} timed out after ${config.timeoutMs} ms${suffix}`, ok: false });
 			} else if (code === null) {
-				settle({ error: `${model} stopped by ${signal ?? "a signal"}`, ok: false });
+				settle({ error: `${model} stopped by ${signal ?? "a signal"}${suffix}`, ok: false });
 			} else {
-				settle({ error: `${model} exited ${code}`, ok: false });
+				settle({ error: `${model} exited ${code}${suffix}`, ok: false });
 			}
+		};
+
+		child.on("close", (code, signal) => {
+			settleRun(code, signal);
+		});
+		child.on("exit", (code, signal) => {
+			timers.push(
+				setTimeout(() => {
+					child.stdout?.destroy();
+					child.stderr?.destroy();
+					child.unref();
+					settleRun(code, signal);
+				}, EXIT_SETTLE_MS),
+			);
 		});
 	});
 };

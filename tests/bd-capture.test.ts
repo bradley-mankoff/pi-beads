@@ -87,7 +87,7 @@ const isBeforeCompactHandler = (handler: AnyHandler): handler is BeforeCompactHa
 const isBeforeAgentStartHandler = (handler: AnyHandler): handler is BeforeAgentStartHandler => typeof handler === "function";
 
 const fakePiSource = `import { spawn } from "node:child_process";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeSync } from "node:fs";
 const args = process.argv.slice(2);
 const modelIndex = args.indexOf("--model");
 const model = modelIndex >= 0 ? args[modelIndex + 1] : "";
@@ -101,7 +101,10 @@ if (conversationFile) {
   try { conversation = readFileSync(conversationFile, "utf8"); } catch { conversation = null; }
 }
 appendFileSync(process.env.FAKE_RECORD, JSON.stringify({ args, conversation, contributor: process.env.PI_MUSE_SDK_CONTRIBUTOR ?? null, cwd: process.cwd(), model }) + "\\n");
-process.stdout.write("fake pi run: " + model + "\\n");
+writeSync(1, "fake pi run: " + model + "\\n");
+if (process.env.FAKE_FAIL_LINE) {
+  writeSync(2, process.env.FAKE_FAIL_LINE + "\\n\\n");
+}
 const finish = () => {
   const failed = process.env.FAKE_FAIL_ALL === "1" || process.env.FAKE_FAIL_MODEL === model || (conversation !== null && conversation.includes("__fail__"));
   process.exit(failed ? 1 : 0);
@@ -115,6 +118,12 @@ if (conversation !== null && conversation.includes("__spawn_child__")) {
 }
 if (conversation !== null && conversation.includes("__ignore_term__")) {
   process.on("SIGTERM", () => {});
+}
+if (conversation !== null && conversation.includes("__leave_child__")) {
+  // A detached command inheriting this process's output and outliving it:
+  // the runner must not wait for it once this process has exited.
+  const leaver = spawn("sleep", ["8"], { detached: true, stdio: "inherit" });
+  leaver.unref();
 }
 if (conversation !== null && (conversation.includes("__hang__") || conversation.includes("__spawn_child__"))) {
   setTimeout(() => process.exit(0), 60000);
@@ -200,6 +209,7 @@ const isExtensionAPI = (value: FakePi): value is ExtensionAPI => typeof value.ap
 type Setup = {
 	addonDir: string;
 	agentDir: string;
+	fakePiPath: string;
 	appends: Array<{ customType: string; through: string | null }>;
 	beforeCompact: (conversation: string, withBeads: boolean) => Promise<void>;
 	firstPrompt: (cwd: string) => Promise<WarningMessage | undefined>;
@@ -375,15 +385,24 @@ const setup = (t: TestContext, options: { failModel: string; withAddon: boolean;
 		return [await warningFrom(sessionHandlers, cwd), await warningFrom(sessionHandlers, cwd)];
 	};
 
-	const runRunner = async (extraEnv: Record<string, string>, runnerPath: string = RUNNER_PATH): Promise<{ code: number | null; elapsedMs: number }> => {
+	const runRunner = async (
+		extraEnv: Record<string, string>,
+		runnerPath: string = RUNNER_PATH,
+		options: { agentDir?: string; removeEnv?: Array<string> } = {},
+	): Promise<{ code: number | null; elapsedMs: number }> => {
 		const startedAt = Date.now();
+		const env = { ...process.env, ...extraEnv };
+
+		for (const name of options.removeEnv ?? []) {
+			delete env[name];
+		}
 
 		const child = spawn(
 			process.execPath,
 			[
 				runnerPath,
 				"--agent-dir",
-				agentDir,
+				options.agentDir ?? agentDir,
 				"--models",
 				JSON.stringify([PRIMARY_MODEL, BACKUP_MODEL]),
 				"--pi-node",
@@ -391,7 +410,7 @@ const setup = (t: TestContext, options: { failModel: string; withAddon: boolean;
 				"--pi-entry",
 				fakePiPath,
 			],
-			{ env: { ...process.env, ...extraEnv }, stdio: "ignore" },
+			{ env, stdio: "ignore" },
 		);
 
 		const code: number | null = await new Promise((resolve) => {
@@ -405,6 +424,7 @@ const setup = (t: TestContext, options: { failModel: string; withAddon: boolean;
 	return {
 		addonDir,
 		agentDir,
+		fakePiPath,
 		appends,
 		beforeCompact,
 		firstPrompt,
@@ -607,6 +627,31 @@ void test("after a run on both models fails the conversation stays waiting, read
 	assert.ok(record.firstFailureAt !== null && record.lastTriedAt !== null && record.firstFailureAt <= record.lastTriedAt, "first failure is no later than the last try");
 	assert.ok(record.lastError?.includes(PRIMARY_MODEL), "last error names the failed primary model");
 	assert.ok(record.lastError?.includes(BACKUP_MODEL), "last error names the failed backup model");
+});
+
+void test("after a failed try the record's last error names the last non-empty line each model's run printed, cut to 300 characters", async (t) => {
+	const { projectDir, recordPath, runRunner, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	seedWaiting(waitingDir, { conversation: "CONV-FAILLINE a waiting conversation to try", name: "failline", projectFolder: projectDir, sessionFolder: projectDir });
+
+	// The stand-in prints this line (then blank lines) and exits 1 on every
+	// model, as a withdrawn model is refused.
+	const failLine = `410: ModelDeprecated ${"x".repeat(400)}`;
+	const { code } = await runRunner({ FAKE_FAIL_ALL: "1", FAKE_FAIL_LINE: failLine });
+
+	assert.equal(code, 0);
+	assert.equal(readRecords(recordPath).length, 2, "both models were tried");
+
+	const record = readWaitingRecord(waitingDir, "failline");
+	const segments = record.lastError?.split("; ") ?? [];
+
+	assert.equal(segments.length, 2, "the last error holds one part for each model tried");
+	assert.ok(segments[0].includes(PRIMARY_MODEL), "the first part names the first model");
+	assert.ok(segments[0].includes("410: ModelDeprecated"), "the first part names what its run printed");
+	assert.ok(segments[1].includes(BACKUP_MODEL), "the second part names the backup model");
+	assert.ok(segments[1].includes("410: ModelDeprecated"), "the second part names what its run printed");
+	assert.ok(record.lastError?.includes(failLine.slice(0, 300)), "the printed line is cut to 300 characters");
+	assert.equal(record.lastError?.includes("x".repeat(300)), false, "nothing past 300 characters of the printed line is recorded");
 });
 
 void test("opening a later session in any folder tries again, and a success removes the kept conversation", async (t) => {
@@ -851,6 +896,193 @@ void test("two launches on a leftover lock leave one runner working", async (t) 
 	assert.deepEqual(waitingFolders(waitingDir), []);
 });
 
+void test("a leftover lock naming a live process that is not a runner does not stop the saving", async (t) => {
+	const { agentDir, projectDir, recordPath, runRunner, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	seedWaiting(waitingDir, { conversation: "CONV-REUSED-PID a waiting conversation to save", name: "reused", projectFolder: projectDir, sessionFolder: projectDir });
+
+	// The pid a killed runner left in its lock now belongs to a sleep: the
+	// runner must see that the live holder is no runner and take the lock over.
+	const sleeper = spawn("sleep", ["30"]);
+
+	assert.ok(sleeper.pid !== undefined, "sleep started");
+	t.after(() => {
+		sleeper.kill("SIGKILL");
+	});
+	writeFileSync(join(agentDir, "bd-capture-runner.lock"), `${sleeper.pid}\n`);
+
+	const { code } = await runRunner({ FAKE_FAIL_ALL: "0", FAKE_FAIL_MODEL: "" });
+
+	assert.equal(code, 0);
+
+	const records = readRecords(recordPath);
+
+	assert.equal(records.length, 1, "the launched runner tried the waiting conversation");
+	assert.equal(records[0].model, PRIMARY_MODEL);
+	assert.deepEqual(waitingFolders(waitingDir), [], "the successful run removed the kept conversation");
+	assert.equal(existsSync(join(agentDir, "bd-capture-runner.lock")), false, "the runner released its taken-over lock");
+});
+
+void test("a leftover lock naming a live program that only mentions the runner does not stop the saving", async (t) => {
+	const { agentDir, projectDir, recordPath, runRunner, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	seedWaiting(waitingDir, { conversation: "CONV-MENTION a waiting conversation to save", name: "mention", projectFolder: projectDir, sessionFolder: projectDir });
+
+	// A live node process whose command line mentions the runner's file name
+	// as a plain argument (an editor with the file open does the same) is no
+	// runner: the runner is not its script argument and its file name is
+	// not followed by --agent-dir.
+	const mentioner = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)", RUNNER_PATH]);
+
+	assert.ok(mentioner.pid !== undefined, "mentioner started");
+	t.after(() => {
+		mentioner.kill("SIGKILL");
+	});
+	writeFileSync(join(agentDir, "bd-capture-runner.lock"), `${mentioner.pid}\n`);
+
+	const { code } = await runRunner({ FAKE_FAIL_ALL: "0", FAKE_FAIL_MODEL: "" });
+
+	assert.equal(code, 0);
+	assert.equal(readRecords(recordPath).length, 1, "the launched runner tried the waiting conversation");
+	assert.deepEqual(waitingFolders(waitingDir), [], "the successful run removed the kept conversation");
+});
+
+void test("a leftover lock naming the launched runner's own pid does not stop the saving", async (t) => {
+	const { agentDir, fakePiPath, projectDir, recordPath, root, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	seedWaiting(waitingDir, { conversation: "CONV-OWNPID a waiting conversation to save", name: "ownpid", projectFolder: projectDir, sessionFolder: projectDir });
+
+	// The wrapper shell writes its own pid into the lock, then execs the
+	// runner under that same pid: the system giving a dead runner's number
+	// to the next runner, as on a restarted machine whose numbers start
+	// again from the same low values.
+	const lockPath = join(agentDir, "bd-capture-runner.lock");
+	const wrapperPath = join(root, "own-pid-runner.sh");
+
+	writeFileSync(
+		wrapperPath,
+		`#!/bin/sh
+printf "%s\\n" "$$" > "$BD_CAPTURE_TEST_LOCK"
+exec "$BD_CAPTURE_TEST_NODE" "$BD_CAPTURE_TEST_RUNNER" --agent-dir "$BD_CAPTURE_TEST_AGENT" --models "$BD_CAPTURE_TEST_MODELS" --pi-node "$BD_CAPTURE_TEST_NODE" --pi-entry "$BD_CAPTURE_TEST_PI"
+`,
+	);
+	chmodSync(wrapperPath, 0o755);
+
+	const child = spawn(wrapperPath, [], {
+		env: {
+			...process.env,
+			BD_CAPTURE_TEST_AGENT: agentDir,
+			BD_CAPTURE_TEST_LOCK: lockPath,
+			BD_CAPTURE_TEST_MODELS: JSON.stringify([PRIMARY_MODEL, BACKUP_MODEL]),
+			BD_CAPTURE_TEST_NODE: process.execPath,
+			BD_CAPTURE_TEST_PI: fakePiPath,
+			BD_CAPTURE_TEST_RUNNER: RUNNER_PATH,
+		},
+		stdio: "ignore",
+	});
+
+	const code: number | null = await new Promise((resolve) => {
+		child.on("close", (closeCode) => resolve(closeCode));
+		child.on("error", () => resolve(null));
+	});
+
+	assert.equal(code, 0);
+
+	const records = readRecords(recordPath);
+
+	assert.equal(records.length, 1, "the launched runner tried the waiting conversation");
+	assert.equal(records[0].model, PRIMARY_MODEL);
+	assert.deepEqual(waitingFolders(waitingDir), [], "the successful run removed the kept conversation");
+	assert.equal(existsSync(lockPath), false, "the runner released the lock it took over");
+});
+
+void test("while a runner works on one long try, a second launch starts no model run and leaves the lock in place", async (t) => {
+	const { agentDir, projectDir, recordPath, runRunner, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	seedWaiting(waitingDir, { conversation: "CONV-LONGTRY takes a while", name: "longtry", projectFolder: projectDir, sessionFolder: projectDir });
+
+	const lockPath = join(agentDir, "bd-capture-runner.lock");
+	const first = runRunner({ FAKE_SLEEP_MS: "2500" });
+
+	await waitUntil("the first runner started its long try", () => tryReadRecords(recordPath).length === 1);
+
+	const lockWhileWorking = readFileSync(lockPath, "utf8");
+	const second = await runRunner({ FAKE_SLEEP_MS: "2500" });
+
+	assert.equal(second.code, 0);
+	assert.equal(tryReadRecords(recordPath).length, 1, "the second launch started no model run");
+	assert.equal(readFileSync(lockPath, "utf8"), lockWhileWorking, "the second launch left the working runner's lock exactly as it was");
+	assert.ok(Number.parseInt(lockWhileWorking.trim(), 10) > 0, "the lock still names the working runner");
+
+	const { code } = await first;
+
+	assert.equal(code, 0);
+	assert.equal(readRecords(recordPath).length, 1, "only the first runner ran a model");
+	assert.deepEqual(waitingFolders(waitingDir), []);
+	assert.equal(existsSync(lockPath), false, "the first runner released the lock when it finished");
+});
+
+void test("a second launch spelling the same agent folder with a trailing slash starts no model run", async (t) => {
+	const { agentDir, projectDir, recordPath, runRunner, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	seedWaiting(waitingDir, { conversation: "CONV-SLASH takes a while", name: "slash", projectFolder: projectDir, sessionFolder: projectDir });
+
+	const lockPath = join(agentDir, "bd-capture-runner.lock");
+	const first = runRunner({ FAKE_SLEEP_MS: "2500" });
+
+	await waitUntil("the first runner started its long try", () => tryReadRecords(recordPath).length === 1);
+
+	const lockWhileWorking = readFileSync(lockPath, "utf8");
+	const second = await runRunner({ FAKE_SLEEP_MS: "2500" }, RUNNER_PATH, { agentDir: `${agentDir}/` });
+
+	assert.equal(second.code, 0);
+	assert.equal(tryReadRecords(recordPath).length, 1, "the second launch, spelling the folder with a trailing slash, started no model run");
+	assert.equal(readFileSync(lockPath, "utf8"), lockWhileWorking, "the second launch left the working runner's lock exactly as it was");
+
+	const { code } = await first;
+
+	assert.equal(code, 0);
+	assert.equal(readRecords(recordPath).length, 1, "only the first runner ran a model");
+	assert.deepEqual(waitingFolders(waitingDir), []);
+	assert.equal(existsSync(lockPath), false, "the first runner released the lock when it finished");
+});
+
+void test("a second launch for a non-ASCII agent folder with no UTF-8 locale starts no model run", async (t) => {
+	const { projectDir, recordPath, root, runRunner } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	const customAgent = join(root, "agent-jos\u00e9");
+	const customWaiting = join(customAgent, "bd-capture-waiting");
+
+	mkdirSync(customAgent, { recursive: true });
+	writeFileSync(join(customAgent, "auth.json"), JSON.stringify({ "opencode-go": { key: "test-key", type: "api_key" } }));
+	seedWaiting(customWaiting, { conversation: "CONV-ACCENT takes a while", name: "accent", projectFolder: projectDir, sessionFolder: projectDir });
+
+	const lockPath = join(customAgent, "bd-capture-runner.lock");
+	const launchEnv = { FAKE_SLEEP_MS: "2500" };
+	const options = { agentDir: customAgent, removeEnv: ["LANG", "LC_ALL", "LC_CTYPE"] };
+	const first = runRunner(launchEnv, RUNNER_PATH, options);
+
+	await waitUntil("the first runner started its long try", () => tryReadRecords(recordPath).length === 1);
+
+	const lockWhileWorking = readFileSync(lockPath, "utf8");
+	const second = await runRunner(launchEnv, RUNNER_PATH, options);
+
+	assert.equal(second.code, 0);
+	assert.equal(tryReadRecords(recordPath).length, 1, "the second launch started no model run");
+	assert.equal(readFileSync(lockPath, "utf8"), lockWhileWorking, "the second launch left the working runner's lock exactly as it was");
+
+	const { code } = await first;
+
+	assert.equal(code, 0);
+
+	const records = readRecords(recordPath);
+
+	assert.equal(records.length, 1, "only the first runner ran a model");
+	assert.equal(records[0].model, PRIMARY_MODEL);
+	assert.deepEqual(waitingFolders(customWaiting), []);
+	assert.equal(existsSync(lockPath), false, "the first runner released the lock when it finished");
+});
+
 void test("a kept folder whose record cannot be read is left in place and named in the log, and an old staging folder is removed", async (t) => {
 	const { logPath, projectDir, recordPath, runRunner, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
 
@@ -900,6 +1132,22 @@ void test("a try that hangs is stopped at the time limit and counts as failed", 
 	assert.ok(record.lastTriedAt !== null, "the hanging try counts as tried");
 	assert.ok(record.firstFailureAt !== null, "the hanging try counts as a first failure");
 	assert.ok(record.lastError?.includes("timed out"), "the last error says the try timed out");
+});
+
+void test("a model run that exits leaving a command holding its output does not hold the runner", async (t) => {
+	const { projectDir, recordPath, runRunner, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	seedWaiting(waitingDir, { conversation: "CONV-LEAVE __leave_child__ exits at once, leaving a command behind", name: "leave", projectFolder: projectDir, sessionFolder: projectDir });
+
+	const { code, elapsedMs } = await runRunner({ FAKE_FAIL_ALL: "0", FAKE_FAIL_MODEL: "" });
+
+	assert.equal(code, 0);
+	assert.ok(elapsedMs < 5000, `the runner settled promptly after the run exited (took ${elapsedMs} ms)`);
+
+	const records = readRecords(recordPath);
+
+	assert.equal(records.length, 1, "the exited run counted as saved and no backup ran");
+	assert.deepEqual(waitingFolders(waitingDir), []);
 });
 
 void test("when the session folder is gone the run works in the project's main folder", async (t) => {
