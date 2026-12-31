@@ -54,7 +54,7 @@ process.stdout.write(result?.message ? "told\\n" : "silent\\n");
 
 // One invocation of the stand-in pi command, as it recorded itself, including
 // the content of the conversation file its prompt named (null if unreadable).
-type RecordedRun = { args: Array<string>; conversation: string | null; contributor: string | null; cwd: string; model: string };
+type RecordedRun = { args: Array<string>; beadsDir: string | null; conversation: string | null; contributor: string | null; cwd: string; model: string };
 
 type ShutdownHandler = (
 	event: { reason: "quit"; type: "session_shutdown" },
@@ -100,7 +100,7 @@ let conversation = null;
 if (conversationFile) {
   try { conversation = readFileSync(conversationFile, "utf8"); } catch { conversation = null; }
 }
-appendFileSync(process.env.FAKE_RECORD, JSON.stringify({ args, conversation, contributor: process.env.PI_MUSE_SDK_CONTRIBUTOR ?? null, cwd: process.cwd(), model }) + "\\n");
+appendFileSync(process.env.FAKE_RECORD, JSON.stringify({ args, beadsDir: process.env.BEADS_DIR ?? null, conversation, contributor: process.env.PI_MUSE_SDK_CONTRIBUTOR ?? null, cwd: process.cwd(), model }) + "\\n");
 writeSync(1, "fake pi run: " + model + "\\n");
 if (process.env.FAKE_FAIL_LINE) {
   writeSync(2, process.env.FAKE_FAIL_LINE + "\\n\\n");
@@ -135,6 +135,10 @@ if (conversation !== null && (conversation.includes("__hang__") || conversation.
 `;
 
 const fakeBdSource = `#!/bin/sh
+if [ "$1" = "where" ] && [ -n "$BEADS_DIR" ]; then
+  printf "%s\\n" "$BEADS_DIR"
+  exit 0
+fi
 if [ "$1" = "where" ] && [ -d ".beads" ]; then
   printf "%s/.beads\\n" "$PWD"
   exit 0
@@ -153,11 +157,12 @@ const isString = (value: unknown): value is string => typeof value === "string";
 const isRecordedRun = (value: unknown): value is RecordedRun => {
 	if (value === null || typeof value !== "object") {return false;}
 
-	if (!("args" in value) || !("conversation" in value) || !("contributor" in value) || !("cwd" in value) || !("model" in value)) {return false;}
+	if (!("args" in value) || !("beadsDir" in value) || !("conversation" in value) || !("contributor" in value) || !("cwd" in value) || !("model" in value)) {return false;}
 
 	return (
 		Array.isArray(value.args) &&
 		value.args.every(isString) &&
+		(value.beadsDir === null || typeof value.beadsDir === "string") &&
 		(value.conversation === null || typeof value.conversation === "string") &&
 		(value.contributor === null || typeof value.contributor === "string") &&
 		typeof value.cwd === "string" &&
@@ -167,6 +172,7 @@ const isRecordedRun = (value: unknown): value is RecordedRun => {
 
 // The shape of the JSON record stored beside a kept conversation.
 type StoredRecord = {
+	beadsDir: string | null;
 	capturedAt: string;
 	firstFailureAt: string | null;
 	lastError: string | null;
@@ -179,11 +185,12 @@ type StoredRecord = {
 const isStoredRecord = (value: unknown): value is StoredRecord => {
 	if (value === null || typeof value !== "object") {return false;}
 
-	if (!("capturedAt" in value) || !("firstFailureAt" in value) || !("lastError" in value) || !("lastTriedAt" in value)) {return false;}
+	if (!("beadsDir" in value) || !("capturedAt" in value) || !("firstFailureAt" in value) || !("lastError" in value) || !("lastTriedAt" in value)) {return false;}
 
 	if (!("projectFolder" in value) || !("sessionFolder" in value) || !("why" in value)) {return false;}
 
 	return (
+		(value.beadsDir === null || typeof value.beadsDir === "string") &&
 		typeof value.capturedAt === "string" &&
 		(value.firstFailureAt === null || typeof value.firstFailureAt === "string") &&
 		(value.lastError === null || typeof value.lastError === "string") &&
@@ -198,13 +205,13 @@ const isStoredRecord = (value: unknown): value is StoredRecord => {
 // these two members: it registers handlers with `on` and appends its capture
 // marker with `appendEntry`.
 type FakePi = {
-	appendEntry: (customType: string, data: { through?: string }) => undefined;
+	appendEntry: (customType: string, data: { through?: string }) => void;
 	on: (event: string, handler: AnyHandler) => () => undefined;
 };
 
 // Narrows the fake to ExtensionAPI for the one call that expects it, on the
 // members checked here. No other ExtensionAPI member is called on the fake.
-const isExtensionAPI = (value: FakePi): value is ExtensionAPI => typeof value.appendEntry === "function" && typeof value.on === "function";
+const isExtensionAPI = (value: FakePi): value is FakePi & ExtensionAPI => typeof value.appendEntry === "function" && typeof value.on === "function";
 
 type Setup = {
 	addonDir: string;
@@ -217,7 +224,11 @@ type Setup = {
 	projectDir: string;
 	recordPath: string;
 	root: string;
-	runRunner: (extraEnv: Record<string, string>, runnerPath?: string) => Promise<{ code: number | null; elapsedMs: number }>;
+	runRunner: (
+		extraEnv: Record<string, string>,
+		runnerPath?: string,
+		options?: { agentDir?: string; removeEnv?: Array<string> },
+	) => Promise<{ code: number | null; elapsedMs: number }>;
 	sameSessionPrompts: (cwd: string) => Promise<Array<WarningMessage | undefined>>;
 	sessionStart: (cwd: string) => Promise<void>;
 	shutdown: (conversation: string, withBeads: boolean) => Promise<void>;
@@ -273,7 +284,7 @@ const setup = (t: TestContext, options: { failModel: string; withAddon: boolean;
 
 	const savedEnv = new Map<string, string | undefined>();
 
-	for (const name of ["PI_CODING_AGENT_DIR", "PATH", "FAKE_RECORD", "FAKE_FAIL_MODEL", "FAKE_FAIL_ALL", "OPENCODE_API_KEY", "PI_MUSE_SDK_CONTRIBUTOR"]) {
+	for (const name of ["PI_CODING_AGENT_DIR", "PATH", "BEADS_DIR", "FAKE_RECORD", "FAKE_FAIL_MODEL", "FAKE_FAIL_ALL", "OPENCODE_API_KEY", "PI_MUSE_SDK_CONTRIBUTOR"]) {
 		savedEnv.set(name, process.env[name]);
 	}
 
@@ -286,6 +297,7 @@ const setup = (t: TestContext, options: { failModel: string; withAddon: boolean;
 	process.env.FAKE_FAIL_ALL = "0";
 	delete process.env.OPENCODE_API_KEY;
 	delete process.env.PI_MUSE_SDK_CONTRIBUTOR;
+	delete process.env.BEADS_DIR;
 	// The command the extension launches is the pi it runs under: process.argv[1].
 	process.argv[1] = fakePiPath;
 
@@ -509,7 +521,18 @@ const hoursAgo = (hours: number): string => new Date(Date.now() - hours * 60 * 6
 // runner tests can seed the waiting folder through the runner's own seam.
 const seedWaiting = (
 	waitingDir: string,
-	options: { capturedAt?: string; conversation: string; firstFailureAt?: string | null; lastError?: string | null; lastTriedAt?: string | null; name: string; projectFolder: string | null; sessionFolder: string },
+	options: {
+		beadsDir?: string | null;
+		capturedAt?: string;
+		conversation: string;
+		firstFailureAt?: string | null;
+		lastError?: string | null;
+		lastTriedAt?: string | null;
+		name: string;
+		omitBeadsDir?: boolean;
+		projectFolder: string | null;
+		sessionFolder: string;
+	},
 ): void => {
 	const folder = join(waitingDir, options.name);
 
@@ -517,6 +540,7 @@ const seedWaiting = (
 	writeFileSync(join(folder, "conversation.md"), options.conversation, { mode: 0o600 });
 
 	const record: StoredRecord = {
+		beadsDir: options.beadsDir ?? null,
 		capturedAt: options.capturedAt ?? "2026-01-01T00:00:00.000Z",
 		firstFailureAt: options.firstFailureAt ?? null,
 		lastError: options.lastError ?? null,
@@ -526,7 +550,9 @@ const seedWaiting = (
 		why: "session end: quit",
 	};
 
-	writeFileSync(join(folder, "record.json"), JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
+	const written = options.omitBeadsDir ? Object.fromEntries(Object.entries(record).filter(([key]) => key !== "beadsDir")) : record;
+
+	writeFileSync(join(folder, "record.json"), JSON.stringify(written, null, 2) + "\n", { mode: 0o600 });
 };
 
 const longConversation = "A lasting lesson about this project: " + "the capture writes its conversation file before starting the model run. ".repeat(30);
@@ -679,6 +705,116 @@ void test("opening a later session in any folder tries again, and a success remo
 	assert.equal(records[2].model, PRIMARY_MODEL);
 	assert.equal(records[2].cwd, realpathSync(projectDir));
 	assert.ok(records[2].conversation?.includes("A lasting lesson about this project:"), "retry read the kept conversation");
+});
+
+void test("a runner launched with another project's BEADS_DIR still runs its model in the conversation's own Beads store", async (t) => {
+	const { projectDir, recordPath, root, runRunner, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	const ownBeadsDir = join(projectDir, ".beads");
+	const otherBeadsDir = join(root, "other-project", ".beads");
+
+	mkdirSync(ownBeadsDir, { recursive: true });
+	mkdirSync(otherBeadsDir, { recursive: true });
+	seedWaiting(waitingDir, {
+		beadsDir: ownBeadsDir,
+		conversation: "CONV-OWNBEADS a waiting conversation for this project",
+		name: "ownbeads",
+		projectFolder: projectDir,
+		sessionFolder: projectDir,
+	});
+
+	const { code } = await runRunner({ BEADS_DIR: otherBeadsDir, FAKE_FAIL_ALL: "0", FAKE_FAIL_MODEL: "" });
+
+	assert.equal(code, 0);
+
+	const records = readRecords(recordPath);
+
+	assert.equal(records.length, 1);
+	assert.equal(records[0].beadsDir, ownBeadsDir, "the model run was pointed at this conversation's own Beads store, not the launching session's");
+	assert.deepEqual(waitingFolders(waitingDir), [], "the kept conversation was removed after its successful run");
+});
+
+void test("a conversation captured through BEADS_DIR is saved in that store by a later launch without it", async (t) => {
+	const { agentDir, projectDir, recordPath, root, runRunner, shutdown, waitingDir } = setup(t, {
+		failModel: "",
+		withAddon: true,
+		withOpenCodeGo: true,
+	});
+
+	const otherProject = join(root, "other-project");
+	const otherBeadsDir = join(otherProject, ".beads");
+
+	mkdirSync(otherBeadsDir, { recursive: true });
+
+	// The session folder has no .beads of its own; BEADS_DIR names the other
+	// project's store, as bd's own docs recommend for a separate Beads
+	// repository. The first tries fail, so the conversation waits.
+	process.env.BEADS_DIR = otherBeadsDir;
+	process.env.FAKE_FAIL_ALL = "1";
+
+	try {
+		await shutdown(longConversation, false);
+	} finally {
+		delete process.env.BEADS_DIR;
+	}
+
+	await waitUntil("the captured conversation is waiting with its failure recorded", () => {
+		const folders = waitingFolders(waitingDir);
+
+		return (
+			folders.length === 1 &&
+			tryReadRecords(recordPath).length === 2 &&
+			readWaitingRecord(waitingDir, folders[0]).lastTriedAt !== null &&
+			!existsSync(join(agentDir, "bd-capture-runner.lock"))
+		);
+	});
+
+	const folders = waitingFolders(waitingDir);
+	const stored = readWaitingRecord(waitingDir, folders[0]);
+
+	assert.equal(stored.sessionFolder, projectDir, "the record holds the session's folder");
+	assert.equal(stored.projectFolder, otherProject, "the record holds the main folder BEADS_DIR named");
+	assert.equal(stored.beadsDir, otherBeadsDir, "the record holds the Beads store named at capture");
+
+	process.env.FAKE_FAIL_ALL = "0";
+
+	const { code } = await runRunner({ FAKE_FAIL_ALL: "0", FAKE_FAIL_MODEL: "" }, RUNNER_PATH, { removeEnv: ["BEADS_DIR"] });
+
+	assert.equal(code, 0);
+
+	const records = readRecords(recordPath);
+
+	assert.equal(records.length, 3, "the later launch tried the conversation again");
+	assert.equal(records[2].beadsDir, otherBeadsDir, "the later launch ran its model in the captured store although BEADS_DIR was not exported");
+	assert.equal(records[2].cwd, realpathSync(projectDir));
+	assert.deepEqual(waitingFolders(waitingDir), [], "the kept conversation was removed after its successful run");
+});
+
+void test("a conversation stored before records named their Beads store still runs in its project's store when BEADS_DIR points elsewhere", async (t) => {
+	const { projectDir, recordPath, root, runRunner, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	const ownBeadsDir = join(projectDir, ".beads");
+	const otherBeadsDir = join(root, "other-project", ".beads");
+
+	mkdirSync(ownBeadsDir, { recursive: true });
+	mkdirSync(otherBeadsDir, { recursive: true });
+	seedWaiting(waitingDir, {
+		conversation: "CONV-LEGACYBEADS stored before records named their Beads store",
+		name: "legacybeads",
+		omitBeadsDir: true,
+		projectFolder: projectDir,
+		sessionFolder: projectDir,
+	});
+
+	const { code } = await runRunner({ BEADS_DIR: otherBeadsDir, FAKE_FAIL_ALL: "0", FAKE_FAIL_MODEL: "" });
+
+	assert.equal(code, 0);
+
+	const records = readRecords(recordPath);
+
+	assert.equal(records.length, 1);
+	assert.equal(records[0].beadsDir, ownBeadsDir, "the model run was pointed at the project's own Beads store, not the launching session's");
+	assert.deepEqual(waitingFolders(waitingDir), [], "the kept conversation was removed after its successful run");
 });
 
 void test("with neither an OpenCode Go sign-in nor the Muse add-on, nothing is stored and no run starts", async (t) => {

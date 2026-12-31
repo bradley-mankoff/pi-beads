@@ -66,6 +66,11 @@ export const isWaitingRecord = (value) => {
 
 	if (!("projectFolder" in value) || !("sessionFolder" in value) || !("why" in value)) {return false;}
 
+	// beadsDir is absent on records stored before captures began naming the
+	// Beads store `bd where` reported; the runner falls back to the
+	// project's own .beads folder for those.
+	if ("beadsDir" in value && value.beadsDir !== null && typeof value.beadsDir !== "string") {return false;}
+
 	return (
 		typeof value.capturedAt === "string" &&
 		(value.firstFailureAt === null || typeof value.firstFailureAt === "string") &&

@@ -24,7 +24,11 @@
  * conversation that always fails does not hold up the rest. When the
  * session's folder is gone the run works in the project's main folder; when
  * that is gone too the conversation is removed and the log says so. Each
- * run's output goes to bd-capture.log in the agent folder, as before.
+ * run is pointed at the Beads store named at capture through BEADS_DIR in
+ * its environment, replacing any the launching session exported, so one
+ * runner serving every project cannot save a lesson in another project's
+ * memories. Each run's output goes to bd-capture.log in the agent folder,
+ * as before.
  */
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
@@ -384,11 +388,30 @@ const closeLog = (handle) => {
 	}
 };
 
+// The Beads store a kept conversation was captured from, as its record
+// names it. Records stored before captures named the store have no
+// beadsDir: their project's own .beads folder is the store when it stands,
+// and otherwise null, leaving the run's folder to be discovered as before.
+const capturedBeadsDir = (record) => {
+	if (typeof record.beadsDir === "string" && record.beadsDir !== "") {return record.beadsDir;}
+
+	if (record.projectFolder !== null && isDirectory(join(record.projectFolder, ".beads"))) {
+		return join(record.projectFolder, ".beads");
+	}
+
+	return null;
+};
+
 // One model run on one conversation, in the session's folder (or the project's
 // main folder when that is gone). Exit 0 is saved; anything else is failed.
 // The run's output goes to the log as before, and its last non-empty line is
-// kept for the failure record.
-const runPiOnce = async (config, model, cwd, promptText) => {
+// kept for the failure record. The run's BEADS_DIR is the store the
+// conversation was captured from, never the one this runner inherited from
+// the session that launched it: bd puts BEADS_DIR before the working
+// folder, so an inherited value would save this project's lessons in
+// another project's memories (or lose them where the named store is wrong
+// for the folder), and the conversation would still be removed as saved.
+const runPiOnce = async (config, model, cwd, beadsDir, promptText) => {
 	// The backup loads the Muse add-on explicitly, since -ne leaves installed
 	// extensions (and so this provider) out, and passes no training setting:
 	// the add-on then uses the person's saved Muse choice.
@@ -474,8 +497,14 @@ const runPiOnce = async (config, model, cwd, promptText) => {
 			resolve(result);
 		};
 
+		const env = { ...process.env };
+
+		delete env.BEADS_DIR;
+
+		if (beadsDir !== null) {env.BEADS_DIR = beadsDir;}
+
 		try {
-			child = spawn(config.piNode, [config.piEntry, ...args], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+			child = spawn(config.piNode, [config.piEntry, ...args], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
 		} catch (error) {
 			settle({ error: `${model} failed to start: ${error instanceof Error ? error.message : String(error)}`, ok: false });
 
@@ -558,11 +587,12 @@ const attempt = async (config, kept) => {
 	if (available.length === 0) {return "skipped";}
 
 	const triedAt = new Date().toISOString();
+	const beadsDir = capturedBeadsDir(record);
 	const promptText = promptFor(join(kept.folder, "conversation.md"), record.why);
 	const errors = [];
 
 	for (const model of available) {
-		const result = await runPiOnce(config, model, cwd, promptText);
+		const result = await runPiOnce(config, model, cwd, beadsDir, promptText);
 
 		if (result.ok) {
 			removeFolder(kept.folder);

@@ -6,9 +6,12 @@
  */
 
 // What one kept conversation remembers about itself: where its session ran,
-// where its project lives, why it was captured and when, and how its model
-// runs have gone so far. firstFailureAt stays null until a run has failed.
+// where its project lives, the Beads store `bd where` named at capture
+// (absent on records stored before captures began naming it), why it was
+// captured and when, and how its model runs have gone so far.
+// firstFailureAt stays null until a run has failed.
 export type WaitingRecord = {
+	beadsDir?: string | null;
 	capturedAt: string;
 	firstFailureAt: string | null;
 	lastError: string | null;
