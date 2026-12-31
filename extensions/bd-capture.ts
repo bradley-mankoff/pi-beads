@@ -20,7 +20,15 @@
  * removes kept conversations: Muse Ember 1.1 at high on OpenCode Go first, then
  * the same model through the person's own Muse sign-in, loading the Muse add-on
  * from pi's agent folder and passing no training setting of its own, so the add-on
- * uses the one saved in the person's Muse settings. A run that exits 0 has saved;
+ * uses the one saved in the person's Muse settings. Before each model
+ * run, the runner proves that store opens with `bd memories` and is the
+ * store `bd where` resolves, in the folder and settings the run would use
+ * (a password the launching session exported is passed on to the check and
+ * the run, is never recorded, and is redacted from the run's output); a
+ * failed check is a failed try, with bd's own message recorded when a bd
+ * command fails, or the runner's own sentence naming the resolved and
+ * captured stores when `bd where` succeeds but resolves another store or
+ * none, and that model run not started. A run that exits 0 has saved;
  * anything else has failed, and the conversation stays kept, its failure recorded,
  * until a run saves it. Each run happens in the background and its output goes to
  * bd-capture.log in pi's agent folder for review; the session never waits for it.

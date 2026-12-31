@@ -27,8 +27,9 @@ const isBeadsEnvName = (name) => name.startsWith("BEADS_") || name.startsWith("B
 // A password-shaped name is never written into a kept record, however long
 // the conversation waits to be saved: the record is a copy on disk, and a
 // password belongs in the environment or credential store it came from, not
-// duplicated beside a conversation. A retry that needs the password fails
-// and stays kept instead of being saved somewhere else.
+// duplicated beside a conversation. A password set by the session that
+// launches the runner is passed to that run instead (see beadsEnvForRun);
+// a retry launched without one fails its store check and stays kept.
 const isSecretBeadsEnvName = (name) => name.includes("PASSWORD") || name.includes("SECRET") || name.includes("TOKEN");
 
 const isRecordableBeadsEnvName = (name) => isBeadsEnvName(name) && !isSecretBeadsEnvName(name);
@@ -41,8 +42,9 @@ export const captureBeadsEnv = (env) =>
 	Object.fromEntries(Object.entries(env).filter(([name, value]) => isRecordableBeadsEnvName(name) && typeof value === "string"));
 
 // The environment one model run sees: the runner's inherited environment with
-// every BEADS_*/BD_* setting cleared, then the settings recorded at capture
-// replayed, then BEADS_DIR set to the store `bd where` named at capture.
+// every non-password BEADS_*/BD_* setting cleared, then the settings recorded
+// at capture replayed, then BEADS_DIR set to the store `bd where` named at
+// capture.
 // bd also chooses its store from BEADS_DOLT_SERVER_MODE and its port and
 // database names, BEADS_DB and BD_DB, and similar variables even when
 // BEADS_DIR is right, so clearing only BEADS_DIR would let the launching
@@ -51,11 +53,17 @@ export const captureBeadsEnv = (env) =>
 // the two prefixes, and no password-shaped name, is replayed, whatever a
 // record holds. When no store was recorded and none stands in the project,
 // BEADS_DIR is cleared too and the run's folder is discovered as before.
+//
+// Password-shaped settings are the one exception to clearing: one in the
+// inherited environment -- set by the session that launched the runner --
+// is kept, so a store that needs a password can still be reached. It is
+// never recorded (captureBeadsEnv leaves it out) and no recorded value is
+// ever replayed over it, so it reaches only the launch that inherited it.
 export const beadsEnvForRun = (env, beadsEnv, beadsDir) => {
 	const runEnv = { ...env };
 
 	for (const name of Object.keys(runEnv)) {
-		if (isBeadsEnvName(name)) {delete runEnv[name];}
+		if (isBeadsEnvName(name) && !isSecretBeadsEnvName(name)) {delete runEnv[name];}
 	}
 
 	if (beadsEnv !== null && typeof beadsEnv === "object" && !Array.isArray(beadsEnv)) {
@@ -68,6 +76,30 @@ export const beadsEnvForRun = (env, beadsEnv, beadsDir) => {
 	else {delete runEnv.BEADS_DIR;}
 
 	return runEnv;
+};
+
+// The values of any password-shaped BEADS_*/BD_* settings in the given
+// environment, longest first so a shorter value never replaces part of a
+// longer one before the longer is redacted whole.
+export const beadsSecretValues = (env) =>
+	Object.entries(env)
+		.filter(([name, value]) => isBeadsEnvName(name) && isSecretBeadsEnvName(name) && typeof value === "string" && value !== "")
+		.map(([, value]) => value)
+		.sort((a, b) => b.length - a.length);
+
+// Text with the values of any password-shaped BEADS_*/BD_* settings in the
+// given environment replaced, for text that will be written down (a kept
+// conversation's record, or the log): a password the launching session lent
+// a run must not be copied into either by way of an error message bd prints
+// or output a model quotes from its environment.
+export const redactBeadsSecrets = (text, env) => {
+	let redacted = text;
+
+	for (const value of beadsSecretValues(env)) {
+		redacted = redacted.replaceAll(value, "[redacted]");
+	}
+
+	return redacted;
 };
 
 // Narrows a parsed JSON value to a stored credential object.

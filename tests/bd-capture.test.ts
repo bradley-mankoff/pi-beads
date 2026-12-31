@@ -110,7 +110,14 @@ const finish = () => {
   const failed = process.env.FAKE_FAIL_ALL === "1" || process.env.FAKE_FAIL_MODEL === model || (conversation !== null && conversation.includes("__fail__"));
   process.exit(failed ? 1 : 0);
 };
-if (conversation !== null && conversation.includes("__spawn_child__")) {
+if (process.env.FAKE_PRINT_BEADS_PASSWORD === "1") {
+  // Print the Beads password in two writes, as a closing model text quoting
+  // its environment might, so no single output chunk holds it whole.
+  const passwordText = process.env.BEADS_DOLT_PASSWORD ?? "";
+  const half = Math.floor(passwordText.length / 2);
+  writeSync(2, passwordText.slice(0, half));
+  setTimeout(() => { writeSync(2, passwordText.slice(half) + "\\n"); finish(); }, 50);
+} else if (conversation !== null && conversation.includes("__spawn_child__")) {
   // Stand in for pi's bash tool: a detached child that writes late unless
   // the pi-like process cleans it up on SIGTERM, as pi does for its commands.
   const markerChild = spawn(process.execPath, ["-e", "setTimeout(() => { require('node:fs').writeFileSync(process.env.CHILD_MARKER, 'late'); }, 1500);"], { detached: true, env: process.env, stdio: "ignore" });
@@ -126,7 +133,9 @@ if (conversation !== null && conversation.includes("__leave_child__")) {
   const leaver = spawn("sleep", ["8"], { detached: true, stdio: "inherit" });
   leaver.unref();
 }
-if (conversation !== null && (conversation.includes("__hang__") || conversation.includes("__spawn_child__"))) {
+if (process.env.FAKE_PRINT_BEADS_PASSWORD === "1") {
+  // The finish is already scheduled by the password print above.
+} else if (conversation !== null && (conversation.includes("__hang__") || conversation.includes("__spawn_child__"))) {
   setTimeout(() => process.exit(0), 60000);
 } else if (process.env.FAKE_SLEEP_MS) {
   setTimeout(finish, Number(process.env.FAKE_SLEEP_MS));
@@ -135,13 +144,33 @@ if (conversation !== null && (conversation.includes("__hang__") || conversation.
 }
 `;
 
+// Stand-in bd, following real bd 1.3.0 where it matters here: `where`
+// names BEADS_DIR only when that folder stands, and otherwise falls back
+// to a .beads in the current folder; `memories` likewise opens the current
+// folder's store when BEADS_DIR is missing, and fails only when neither
+// stands. FAKE_BD_MEMORIES_HANG prints its message, then never answers.
 const fakeBdSource = `#!/bin/sh
-if [ "$1" = "where" ] && [ -n "$BEADS_DIR" ]; then
+if [ "$1" = "where" ] && [ -n "$BEADS_DIR" ] && [ -d "$BEADS_DIR" ]; then
   printf "%s\\n" "$BEADS_DIR"
   exit 0
 fi
 if [ "$1" = "where" ] && [ -d ".beads" ]; then
   printf "%s/.beads\\n" "$PWD"
+  exit 0
+fi
+if [ "$1" = "memories" ]; then
+  if [ -n "$BEADS_DIR" ] && [ ! -d "$BEADS_DIR" ] && [ ! -d ".beads" ]; then
+    printf "Error: no beads database found\\nHint: fake bd cannot open %s\\n" "$BEADS_DIR" >&2
+    exit 1
+  fi
+  if [ -n "$FAKE_BD_EXPECT_PASSWORD" ] && [ "$BEADS_DOLT_PASSWORD" != "$FAKE_BD_EXPECT_PASSWORD" ]; then
+    printf "%s\\n" "Error: fake bd cannot open the store: password authentication failed" >&2
+    exit 1
+  fi
+  if [ -n "$FAKE_BD_MEMORIES_HANG" ]; then
+    printf "%s\\n" "Error: fake bd cannot reach the server" >&2
+    exec sleep 60
+  fi
   exit 0
 fi
 exit 1
@@ -940,9 +969,10 @@ void test("a conversation captured with Dolt server settings is retried with tho
 
 	const firstRecords = readRecords(recordPath);
 	const expectedRunEnv = { ...capturedEnv, BEADS_DIR: stored.beadsDir };
+	const expectedFirstRunEnv = { ...expectedRunEnv, BEADS_DOLT_PASSWORD: "capture-password-not-recorded" };
 
-	assert.deepEqual(firstRecords[0].beadsEnv, expectedRunEnv, "the first tries ran with the captured settings and no password");
-	assert.deepEqual(firstRecords[1].beadsEnv, expectedRunEnv, "the backup try ran with the captured settings and no password");
+	assert.deepEqual(firstRecords[0].beadsEnv, expectedFirstRunEnv, "the first tries ran with the captured settings and the password the launching session had");
+	assert.deepEqual(firstRecords[1].beadsEnv, expectedFirstRunEnv, "the backup try ran with the captured settings and the password the launching session had");
 
 	process.env.FAKE_FAIL_ALL = "0";
 
@@ -957,6 +987,223 @@ void test("a conversation captured with Dolt server settings is retried with tho
 	assert.equal(records.length, 3, "the later launch tried the conversation again");
 	assert.deepEqual(records[2].beadsEnv, expectedRunEnv, "the later launch ran its model with the captured server settings although they were not exported");
 	assert.deepEqual(waitingFolders(waitingDir), [], "the kept conversation was removed after its successful run");
+});
+
+void test("when the project's store cannot be opened, no model run starts, the conversation stays kept with bd's message recorded, and two such failures stop the launch", async (t) => {
+	const { logPath, projectDir, recordPath, root, runRunner, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	const missingStore = join(root, "missing-store");
+	const otherBeadsDir = join(root, "other-project", ".beads");
+
+	mkdirSync(otherBeadsDir, { recursive: true });
+
+	// The captured store is never created, so fake bd memories cannot open it.
+	// The launching session's BEADS_DIR names an existing other store, so the
+	// check can only fail by using the captured store, as a model run would.
+	seedWaiting(waitingDir, {
+		beadsDir: missingStore,
+		capturedAt: "2026-02-01T00:00:00.000Z",
+		conversation: "CONV-CLOSED-A store cannot be opened",
+		name: "closed-a",
+		projectFolder: projectDir,
+		sessionFolder: projectDir,
+	});
+	seedWaiting(waitingDir, {
+		beadsDir: missingStore,
+		capturedAt: "2026-02-02T00:00:00.000Z",
+		conversation: "CONV-CLOSED-B store cannot be opened",
+		name: "closed-b",
+		projectFolder: projectDir,
+		sessionFolder: projectDir,
+	});
+	seedWaiting(waitingDir, {
+		beadsDir: missingStore,
+		capturedAt: "2026-02-03T00:00:00.000Z",
+		conversation: "CONV-CLOSED-C never reached in this launch",
+		name: "closed-c",
+		projectFolder: projectDir,
+		sessionFolder: projectDir,
+	});
+
+	const { code } = await runRunner({ BEADS_DIR: otherBeadsDir, FAKE_FAIL_ALL: "0", FAKE_FAIL_MODEL: "" });
+
+	assert.equal(code, 0);
+	assert.equal(existsSync(recordPath), false, "no model run started when the store could not be opened");
+	assert.deepEqual(waitingFolders(waitingDir).sort(), ["closed-a", "closed-b", "closed-c"], "every conversation stays kept");
+
+	const expectedMessage = `Error: no beads database found\nHint: fake bd cannot open ${missingStore}`;
+
+	for (const folder of ["closed-a", "closed-b"]) {
+		const record = readWaitingRecord(waitingDir, folder);
+
+		assert.equal(record.lastError, expectedMessage, "the record holds bd's own message as the last error");
+		assert.ok(record.firstFailureAt !== null && !Number.isNaN(Date.parse(record.firstFailureAt)), "the failed check set the first failure time");
+		assert.ok(record.lastTriedAt !== null && record.firstFailureAt !== null && record.firstFailureAt <= record.lastTriedAt, "the failed check counts as a try");
+	}
+
+	const untouched = readWaitingRecord(waitingDir, "closed-c");
+
+	assert.equal(untouched.firstFailureAt, null, "two failed checks in a row stopped the launch before the third conversation");
+	assert.equal(untouched.lastTriedAt, null, "the third conversation was not tried in this launch");
+	assert.equal(untouched.lastError, null, "the third conversation holds no error from this launch");
+
+	const log = readFileSync(logPath, "utf8");
+
+	assert.ok(log.includes("capture failed"), "the log names the failed try");
+	assert.ok(log.includes(expectedMessage), "the log carries bd's message for the failed try");
+});
+
+void test("when bd resolves a different store than the captured one, no model run starts and the conversation stays kept", async (t) => {
+	const { logPath, projectDir, recordPath, root, runRunner, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	const missingStore = join(root, "missing-store");
+
+	// The session folder has a store of its own, as a repo worked in with
+	// BEADS_DIR exported to another project would. Fake bd follows real bd
+	// 1.3.0 here: with BEADS_DIR missing it falls back to this folder's
+	// store, so `bd memories` alone would open the wrong store and pass.
+	mkdirSync(join(projectDir, ".beads"), { recursive: true });
+	seedWaiting(waitingDir, {
+		beadsDir: missingStore,
+		conversation: "CONV-FALLBACK captured store is gone, session folder has its own",
+		name: "fallback",
+		projectFolder: projectDir,
+		sessionFolder: projectDir,
+	});
+
+	const { code } = await runRunner({ FAKE_FAIL_ALL: "0", FAKE_FAIL_MODEL: "" });
+
+	assert.equal(code, 0);
+	assert.equal(existsSync(recordPath), false, "no model run started on the wrong store");
+	assert.deepEqual(waitingFolders(waitingDir), ["fallback"], "the conversation stays kept");
+
+	const record = readWaitingRecord(waitingDir, "fallback");
+	const expectedMessage = `bd where resolved ${join(realpathSync(projectDir), ".beads")} instead of the captured store ${missingStore}`;
+
+	assert.equal(record.lastError, expectedMessage, "the record names the store bd resolved and the captured store it replaced");
+	assert.ok(record.firstFailureAt !== null && record.lastTriedAt !== null, "the fallback counted as a failed try");
+	assert.ok(readFileSync(logPath, "utf8").includes(expectedMessage), "the log carries the same message");
+});
+
+void test("when bd does not answer in time, the record keeps what bd printed", async (t) => {
+	const { projectDir, recordPath, runRunner, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	mkdirSync(join(projectDir, ".beads"), { recursive: true });
+	seedWaiting(waitingDir, {
+		beadsDir: join(projectDir, ".beads"),
+		conversation: "CONV-HANGSTORE server accepts connections but never answers",
+		name: "hangstore",
+		projectFolder: projectDir,
+		sessionFolder: projectDir,
+	});
+
+	// The check limit is shortened for this test; fake bd prints its message
+	// and then never answers, as a hung Dolt server does. The runner stops
+	// it at the limit, but its printed message is the record's last error,
+	// not the runner's timeout text.
+	const { code } = await runRunner({ BD_CAPTURE_STORE_CHECK_TIMEOUT_MS: "300", FAKE_BD_MEMORIES_HANG: "1", FAKE_FAIL_ALL: "0", FAKE_FAIL_MODEL: "" });
+
+	assert.equal(code, 0);
+	assert.equal(existsSync(recordPath), false, "no model run started");
+	assert.deepEqual(waitingFolders(waitingDir), ["hangstore"], "the conversation stays kept");
+
+	const record = readWaitingRecord(waitingDir, "hangstore");
+
+	assert.equal(record.lastError, "Error: fake bd cannot reach the server", "the record holds what bd printed before it stopped answering");
+	assert.ok(record.firstFailureAt !== null && record.lastTriedAt !== null, "the timed-out check counted as a failed try");
+});
+
+void test("a Beads password set by the launching session reaches the bd memories check and the model run, and stands in neither record nor log", async (t) => {
+	const { logPath, projectDir, recordPath, root, runRunner, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	const ownBeadsDir = join(projectDir, ".beads");
+	const otherBeadsDir = join(root, "other-project", ".beads");
+	const rightPassword = "launch-right-password-7391";
+	const wrongPassword = "launch-wrong-password-4582";
+
+	mkdirSync(ownBeadsDir, { recursive: true });
+	mkdirSync(otherBeadsDir, { recursive: true });
+	seedWaiting(waitingDir, {
+		beadsDir: ownBeadsDir,
+		beadsEnv: { BEADS_DOLT_SERVER_DATABASE: "own-db" },
+		conversation: "CONV-PASSWORD a waiting conversation whose store needs a password",
+		name: "passwordstore",
+		projectFolder: projectDir,
+		sessionFolder: projectDir,
+	});
+
+	// Fake bd memories opens the store only for the right password. A wrong
+	// one therefore fails the check alone: no model starts, and the try fails.
+	const wrongLaunch = await runRunner({
+		BEADS_DIR: otherBeadsDir,
+		BEADS_DOLT_PASSWORD: wrongPassword,
+		FAKE_BD_EXPECT_PASSWORD: rightPassword,
+		FAKE_FAIL_ALL: "0",
+		FAKE_FAIL_MODEL: "",
+	});
+
+	assert.equal(wrongLaunch.code, 0);
+	assert.equal(existsSync(recordPath), false, "a wrong password started no model run");
+
+	const afterWrong = readWaitingRecord(waitingDir, "passwordstore");
+
+	assert.equal(afterWrong.lastError, "Error: fake bd cannot open the store: password authentication failed", "the record holds bd's message for the wrong password");
+	assert.ok(afterWrong.firstFailureAt !== null && afterWrong.lastTriedAt !== null, "the wrong password counted as a failed try");
+	assert.equal(readFileSync(join(waitingDir, "passwordstore", "record.json"), "utf8").includes(wrongPassword), false, "the record holds no wrong password value");
+
+	// The right password, set by the session launching this runner, reaches
+	// the check (fake bd opens only for it) and both model runs. The models
+	// fail, so the conversation stays kept and its record can be checked.
+	const rightLaunch = await runRunner({
+		BEADS_DIR: otherBeadsDir,
+		BEADS_DOLT_PASSWORD: rightPassword,
+		FAKE_BD_EXPECT_PASSWORD: rightPassword,
+		FAKE_FAIL_ALL: "1",
+		FAKE_FAIL_MODEL: "",
+	});
+
+	assert.equal(rightLaunch.code, 0);
+
+	const records = readRecords(recordPath);
+
+	assert.equal(records.length, 2, "the check passed with the launching password and both models were tried");
+
+	const expectedEnv = { BEADS_DIR: ownBeadsDir, BEADS_DOLT_PASSWORD: rightPassword, BEADS_DOLT_SERVER_DATABASE: "own-db" };
+
+	assert.deepEqual(records[0].beadsEnv, expectedEnv, "the first model run got the launching password with the captured settings");
+	assert.deepEqual(records[1].beadsEnv, expectedEnv, "the backup model run got the launching password with the captured settings");
+	assert.deepEqual(waitingFolders(waitingDir), ["passwordstore"], "the conversation stays kept after its failed model runs");
+	assert.equal(readFileSync(join(waitingDir, "passwordstore", "record.json"), "utf8").includes(rightPassword), false, "the record holds no password value");
+
+	const log = readFileSync(logPath, "utf8");
+
+	assert.equal(log.includes(rightPassword), false, "the log holds no password value");
+	assert.equal(log.includes(wrongPassword), false, "the log holds no wrong password value");
+
+	// A model whose closing text quotes its environment would put the
+	// password in its output, which the runner writes to the log and keeps
+	// the last line of in the record. The stand-in pi prints it in two
+	// writes 50 ms apart, so no single chunk holds it whole; neither place
+	// may hold it afterwards, in whole or in halves joined across chunks.
+	const printingLaunch = await runRunner({
+		BEADS_DIR: otherBeadsDir,
+		BEADS_DOLT_PASSWORD: rightPassword,
+		FAKE_BD_EXPECT_PASSWORD: rightPassword,
+		FAKE_FAIL_ALL: "1",
+		FAKE_FAIL_MODEL: "",
+		FAKE_PRINT_BEADS_PASSWORD: "1",
+	});
+
+	assert.equal(printingLaunch.code, 0);
+	assert.equal(readRecords(recordPath).length, 4, "both models were tried again and each printed the password");
+
+	const printingRecordText = readFileSync(join(waitingDir, "passwordstore", "record.json"), "utf8");
+	const printingLog = readFileSync(logPath, "utf8");
+
+	assert.equal(printingRecordText.includes(rightPassword), false, "the record holds no password value the model printed");
+	assert.equal(printingLog.includes(rightPassword), false, "the log holds no password value the model printed, split across chunks or whole");
+	assert.ok(printingLog.includes("[redacted]"), "the log shows the printed password was redacted");
+	assert.ok(readWaitingRecord(waitingDir, "passwordstore").lastError?.includes("[redacted]"), "the record's last error shows the printed password was redacted");
 });
 
 void test("with neither an OpenCode Go sign-in nor the Muse add-on, nothing is stored and no run starts", async (t) => {

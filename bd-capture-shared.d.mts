@@ -32,13 +32,23 @@ export declare const museAddonDir: (agentDir: string) => string;
 export declare const captureBeadsEnv: (env: Record<string, string | undefined>) => Record<string, string>;
 
 // The environment one model run sees: the inherited environment with every
-// BEADS_*/BD_* setting cleared, the recorded settings replayed, and BEADS_DIR
-// set to the store named at capture (cleared when there is none).
+// non-password BEADS_*/BD_* setting cleared, the recorded settings replayed,
+// BEADS_DIR set to the store named at capture (cleared when there is none),
+// and any password-shaped setting the inherited environment had kept (it is
+// never recorded, and no recorded one is replayed).
 export declare const beadsEnvForRun: (
 	env: Record<string, string | undefined>,
 	beadsEnv: Record<string, string> | null | undefined,
 	beadsDir: string | null,
 ) => Record<string, string | undefined>;
+
+// The values of any password-shaped BEADS_*/BD_* settings in the given
+// environment, longest first.
+export declare const beadsSecretValues: (env: Record<string, string | undefined>) => Array<string>;
+
+// Text with the values of any password-shaped BEADS_*/BD_* settings in the
+// given environment replaced, for text that will be written down.
+export declare const redactBeadsSecrets: (text: string, env: Record<string, string | undefined>) => string;
 
 export declare const hasOpenCodeGoSignIn: (agentDir: string) => boolean;
 

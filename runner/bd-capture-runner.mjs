@@ -12,6 +12,8 @@
  * it owns (extensions/bd-capture.ts), so the names stand in one place only.
  * BD_CAPTURE_TIMEOUT_MS in the environment shortens the per-run time limit
  * (30 minutes by default); a run stopped at the limit counts as failed.
+ * BD_CAPTURE_STORE_CHECK_TIMEOUT_MS likewise shortens the store check's
+ * limit (30 seconds by default, above bd's own give-up).
  *
  * Only one runner works at a time for each agent folder: a lock file holding
  * the working runner's pid keeps launched duplicates out, and a lock whose
@@ -29,17 +31,31 @@
  * replayed and every such setting the launching session exported cleared,
  * so one runner serving every project cannot save a lesson in another
  * project's memories (or lose it where the launcher's settings name no
- * store for this folder). A password is never recorded or replayed, so a
- * store that needs one cannot be reached by a retry and the conversation
- * stays kept until one can be saved. Each run's output goes to bd-capture.log
- * in the agent folder, as before.
+ * store for this folder). Password-shaped settings are the exception: never
+ * recorded or replayed from a record, but one set by the session that
+ * launched this runner is passed on, as below. Before each model run,
+ * the runner proves the captured store is the one it would use, in the
+ * folder and with the environment the model run would get: `bd where`
+ * must resolve that store (real bd falls back to a store in the folder
+ * when BEADS_DIR is missing or empty, so a successful `bd memories` in
+ * the wrong store proves nothing), and `bd memories` must open it (`bd
+ * where` alone succeeds without the password a server store needs). A
+ * failed check is a failed try: that model run does not start, bd's own
+ * message is recorded as (part of) the last error when a bd command fails,
+ * or the runner's own sentence naming the resolved and captured stores
+ * when `bd where` succeeds but resolves another store or none, and the
+ * conversation stays kept for a later launch -- which reaches the store
+ * again if its launching session exports the password. A model run's
+ * output reaches the log and its record with any launching-session
+ * password redacted.
+ * Each run's output goes to bd-capture.log in the agent folder, as before.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { beadsEnvForRun, hasAnyCaptureModel, hasOpenCodeGoSignIn, isDirectory, loadKeptConversations, museAddonDir, waitingDir } from "../bd-capture-shared.mjs";
+import { beadsEnvForRun, beadsSecretValues, hasAnyCaptureModel, hasOpenCodeGoSignIn, isDirectory, loadKeptConversations, museAddonDir, redactBeadsSecrets, waitingDir } from "../bd-capture-shared.mjs";
 
 // A run that has not ended within this limit is stopped and counts as failed.
 const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000;
@@ -65,6 +81,15 @@ const STOP_AFTER_FAILURES = 2;
 // A failed run's last printed line is kept to this many characters in the
 // record, beside the model's name, so a later warning can say why it failed.
 const LAST_LINE_MAX_CHARS = 300;
+
+// How long a store check (`bd where` and `bd memories`) may take before it
+// counts as failed. It sits clearly above bd's own give-up, just after
+// 10 seconds on a server that accepts connections but never answers, so
+// bd prints its own message and exits before this limit stops it; a store
+// that cannot be opened at all (a server down, a password missing) must
+// not hold this launch up for ever either, while a healthy store answers
+// far sooner.
+const STORE_CHECK_TIMEOUT_MS = 30_000;
 
 const promptFor = (file, why) => `You keep the lasting lessons of a pi session in this repo's Beads memory. Part of the session's conversation (${why}) is in ${file}: user and assistant text, and tool errors. Today is ${new Date().toISOString().slice(0, 10)}.
 
@@ -102,6 +127,14 @@ const timeoutFromEnv = () => {
 	const parsed = Number(process.env.BD_CAPTURE_TIMEOUT_MS);
 
 	return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_TIMEOUT_MS;
+};
+
+// The store check's limit, shortened by BD_CAPTURE_STORE_CHECK_TIMEOUT_MS
+// in tests, as BD_CAPTURE_TIMEOUT_MS shortens a model run's.
+const storeCheckTimeoutFromEnv = () => {
+	const parsed = Number(process.env.BD_CAPTURE_STORE_CHECK_TIMEOUT_MS);
+
+	return Number.isInteger(parsed) && parsed > 0 ? parsed : STORE_CHECK_TIMEOUT_MS;
 };
 
 const appendToLog = (logPath, text) => {
@@ -396,12 +429,82 @@ const closeLog = (handle) => {
 // names it. Records stored before captures named the store have no beadsDir
 // and no recorded Beads settings: their project's own .beads folder is the
 // store when it stands, and otherwise null, leaving the run's folder to be
-// discovered as before, with no launcher setting reaching the run either way.
+// discovered as before, with no non-password launcher setting reaching the
+// run either way (a password-shaped one may, as beadsEnvForRun allows).
 const capturedBeadsDir = (record) => {
 	if (typeof record.beadsDir === "string" && record.beadsDir !== "") {return record.beadsDir;}
 
 	if (record.projectFolder !== null && isDirectory(join(record.projectFolder, ".beads"))) {
 		return join(record.projectFolder, ".beads");
+	}
+
+	return null;
+};
+
+// One bd command for the store check, in cwd with env. What it printed is
+// kept even when the check limit stops it: bd's own message for a server
+// that never answers is worth more in the record than this runner's
+// timeout text, so a stopped command with output reports that output.
+// A password-shaped setting in env came only from the launching session,
+// and its value is redacted from any message before it is written anywhere.
+const runBdCheck = (args, cwd, env, timeoutMs, maxBuffer) => {
+	const result = spawnSync("bd", args, { cwd, env, encoding: "utf8", maxBuffer, timeout: timeoutMs });
+	const stdout = typeof result.stdout === "string" ? result.stdout : "";
+
+	if (result.status === 0) {return { ok: true, stdout };}
+
+	const printed = [result.stdout, result.stderr].flatMap((text) => (typeof text === "string" && text.trim() !== "" ? [text.trim()] : [])).join("\n");
+
+	const fallback = result.error
+		? result.error.message
+		: result.status === null
+			? `bd ${args[0]} stopped by ${result.signal ?? "a signal"}`
+			: `bd ${args[0]} exited ${result.status}`;
+
+	return { message: redactBeadsSecrets(printed === "" ? fallback : printed, env), ok: false };
+};
+
+// A store path spelled the way the filesystem canonicalises it, so a
+// captured path through a symlink (or /tmp for /private/tmp) compares
+// equal to the same store `bd where` names. A path that no longer stands
+// cannot be canonicalised and stays as resolved against cwd.
+const canonicalStorePath = (storePath, cwd) => {
+	const absolute = resolve(cwd, storePath);
+
+	try {
+		return realpathSync(absolute);
+	} catch {
+		return absolute;
+	}
+};
+
+// Whether the conversation's captured Beads store can be opened in cwd
+// with env -- the folder and settings its model run would use. Null when
+// it can; otherwise bd's own message, so the record can hold it as the
+// last error. Two proofs, because neither alone is enough: `bd memories`
+// must open a store (`bd where` alone succeeds without the password a
+// server store needs), and `bd where` must resolve the captured store
+// (real bd falls back to a store in the folder when BEADS_DIR is missing
+// or empty, so `bd memories` can succeed in the wrong store). Memories is
+// asked first so its own message is the record's in the common failures.
+// A conversation captured before records named their store has no
+// expected store; its folder's discovered store is then the one to prove,
+// by `bd memories` alone.
+const checkStoreOpens = (cwd, env, expectedStore, timeoutMs) => {
+	const memories = runBdCheck(["memories"], cwd, env, timeoutMs, 16 * 1024 * 1024);
+
+	if (!memories.ok) {return memories.message;}
+
+	if (expectedStore !== null) {
+		const where = runBdCheck(["where"], cwd, env, timeoutMs, 1024 * 1024);
+
+		if (!where.ok) {return where.message;}
+
+		const resolved = (where.stdout.split("\n")[0] ?? "").trim();
+
+		if (resolved === "" || canonicalStorePath(resolved, cwd) !== canonicalStorePath(expectedStore, cwd)) {
+			return redactBeadsSecrets(`bd where resolved ${resolved === "" ? "no store" : resolved} instead of the captured store ${expectedStore}`, env);
+		}
 	}
 
 	return null;
@@ -422,7 +525,14 @@ const capturedBeadsDir = (record) => {
 // store in `bd prime` and `bd where` while `bd remember` alone would have
 // written to its own folder's store; with BEADS_DIR set to the named store,
 // remember follows where and prime, which is what that session was shown.
-const runPiOnce = async (config, model, cwd, record, promptText) => {
+// The one exception to clearing the launching session's settings is a
+// password-shaped one it exported: beadsEnvForRun keeps it, and the caller
+// here passes the one environment to the store check and to every model
+// run, so the check proves the store in exactly the settings the run uses.
+// A password a model quotes from its environment is redacted from the
+// output written to the log and from the last line kept for the record,
+// including a value split across two output chunks (see flushLog below).
+const runPiOnce = async (config, model, cwd, env, promptText) => {
 	// The backup loads the Muse add-on explicitly, since -ne leaves installed
 	// extensions (and so this provider) out, and passes no training setting:
 	// the add-on then uses the person's saved Muse choice.
@@ -445,26 +555,107 @@ const runPiOnce = async (config, model, cwd, record, promptText) => {
 		const timers = [];
 		const decoders = { stderr: new StringDecoder("utf8"), stdout: new StringDecoder("utf8") };
 		const partials = { stderr: "", stdout: "" };
+		const secretValues = beadsSecretValues(env);
+		const logPending = { stderr: "", stdout: "" };
 
 		let lastLine = null;
 
 		const noteLine = (line) => {
 			const trimmed = line.trim();
 
-			if (trimmed) {lastLine = trimmed.slice(0, LAST_LINE_MAX_CHARS);}
+			// Redacted before the cut, so a password crossing it leaves no
+			// fragment of itself in the record.
+			if (trimmed) {lastLine = redactBeadsSecrets(trimmed, env).slice(0, LAST_LINE_MAX_CHARS);}
 		};
 
-		const feed = (stream, chunk) => {
-			if (log !== undefined) {
-				try {
-					writeSync(log, chunk);
-				} catch {
-					// The log cannot be written: the line is still captured for
-					// the record below, and the run goes on.
+		// Writes pending output text for one stream to the log with any
+		// launching-session password redacted. Unless final, text that could
+		// still become a password is held back: the longest ending of the
+		// pending text that is the start of a password, and any whole
+		// password such an ending would cut through. A password is then
+		// redacted whole whenever it arrives, split across chunks or not.
+		const flushLog = (stream, final) => {
+			if (log === undefined) {
+				logPending[stream] = "";
+
+				return;
+			}
+
+			let pending = logPending[stream];
+
+			if (final) {pending += decoders[stream].end();}
+
+			let flushEnd = pending.length;
+
+			if (!final) {
+				let hold = 0;
+
+				for (const secret of secretValues) {
+					const longest = Math.min(secret.length - 1, pending.length);
+
+					for (let n = longest; n > hold; n--) {
+						if (pending.endsWith(secret.slice(0, n))) {
+							hold = n;
+
+							break;
+						}
+					}
+				}
+
+				flushEnd = pending.length - hold;
+
+				let moved = true;
+
+				while (moved) {
+					moved = false;
+
+					for (const secret of secretValues) {
+						let at = pending.indexOf(secret);
+
+						while (at >= 0) {
+							if (at < flushEnd && flushEnd < at + secret.length) {
+								flushEnd = at;
+								moved = true;
+							}
+
+							at = pending.indexOf(secret, at + 1);
+						}
+					}
 				}
 			}
 
-			const lines = (partials[stream] + decoders[stream].write(chunk)).split("\n");
+			const flushing = pending.slice(0, flushEnd);
+
+			logPending[stream] = pending.slice(flushEnd);
+
+			if (flushing === "") {return;}
+
+			try {
+				writeSync(log, redactBeadsSecrets(flushing, env));
+			} catch {
+				// The log cannot be written: the line is still captured for
+				// the record below, and the run goes on.
+			}
+		};
+
+		const feed = (stream, chunk) => {
+			const text = decoders[stream].write(chunk);
+
+			if (log !== undefined) {
+				if (secretValues.length === 0) {
+					try {
+						writeSync(log, chunk);
+					} catch {
+						// The log cannot be written: the line is still captured for
+						// the record below, and the run goes on.
+					}
+				} else {
+					logPending[stream] += text;
+					flushLog(stream, false);
+				}
+			}
+
+			const lines = (partials[stream] + text).split("\n");
 
 			partials[stream] = lines.pop() ?? "";
 
@@ -504,11 +695,14 @@ const runPiOnce = async (config, model, cwd, record, promptText) => {
 				clearTimeout(pending);
 			}
 
+			if (secretValues.length > 0) {
+				flushLog("stdout", true);
+				flushLog("stderr", true);
+			}
+
 			closeLog(log);
 			resolve(result);
 		};
-
-		const env = beadsEnvForRun(process.env, record.beadsEnv, capturedBeadsDir(record));
 
 		try {
 			child = spawn(config.piNode, [config.piEntry, ...args], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
@@ -529,7 +723,8 @@ const runPiOnce = async (config, model, cwd, record, promptText) => {
 		});
 
 		const settleRun = (code, signal) => {
-			const printed = lastPrintedLine();
+			const printedLine = lastPrintedLine();
+			const printed = printedLine === null ? null : redactBeadsSecrets(printedLine, env);
 			const suffix = printed === null ? "" : `: ${printed}`;
 
 			if (code === 0) {
@@ -571,8 +766,25 @@ const saveRecord = (folder, record) => {
 	}
 };
 
+// Records a failed try on a kept conversation: its first failure time is
+// set once, its last try and last error are updated, and the failure goes
+// to the log. A failed store check and failed model runs record alike.
+const recordFailure = (config, kept, cwd, triedAt, lastError) => {
+	const { record } = kept;
+
+	if (record.firstFailureAt === null) {record.firstFailureAt = triedAt;}
+
+	record.lastError = lastError;
+	record.lastTriedAt = triedAt;
+	saveRecord(kept.folder, record);
+	logLine(config.logPath, `${cwd} (${record.why}) capture failed: ${record.lastError}`);
+};
+
 // Tries one kept conversation on each available model, in order. Saving
-// removes it; failing keeps it with the failure recorded.
+// removes it; failing keeps it with the failure recorded. Before each
+// model run, the store check proves the project's lessons can be read in
+// the folder and settings the run would use; when it fails the try has
+// failed and that model (and any after it) does not start.
 const attempt = async (config, kept) => {
 	const { record } = kept;
 
@@ -593,12 +805,22 @@ const attempt = async (config, kept) => {
 
 	if (available.length === 0) {return "skipped";}
 
+	const expectedStore = capturedBeadsDir(record);
+	const env = beadsEnvForRun(process.env, record.beadsEnv, expectedStore);
 	const triedAt = new Date().toISOString();
 	const promptText = promptFor(join(kept.folder, "conversation.md"), record.why);
 	const errors = [];
 
 	for (const model of available) {
-		const result = await runPiOnce(config, model, cwd, record, promptText);
+		const storeError = checkStoreOpens(cwd, env, expectedStore, config.storeCheckTimeoutMs);
+
+		if (storeError !== null) {
+			errors.push(storeError);
+
+			break;
+		}
+
+		const result = await runPiOnce(config, model, cwd, env, promptText);
 
 		if (result.ok) {
 			removeFolder(kept.folder);
@@ -610,12 +832,7 @@ const attempt = async (config, kept) => {
 		errors.push(result.error);
 	}
 
-	if (record.firstFailureAt === null) {record.firstFailureAt = triedAt;}
-
-	record.lastError = errors.join("; ");
-	record.lastTriedAt = triedAt;
-	saveRecord(kept.folder, record);
-	logLine(config.logPath, `${cwd} (${record.why}) capture failed: ${record.lastError}`);
+	recordFailure(config, kept, cwd, triedAt, errors.join("; "));
 
 	return "failed";
 };
@@ -691,6 +908,7 @@ const config = {
 	models: parseModels(flagValue(cliArgs, "--models")),
 	piEntry: flagValue(cliArgs, "--pi-entry") ?? "",
 	piNode: flagValue(cliArgs, "--pi-node") ?? process.execPath,
+	storeCheckTimeoutMs: storeCheckTimeoutFromEnv(),
 	timeoutMs: timeoutFromEnv(),
 };
 
