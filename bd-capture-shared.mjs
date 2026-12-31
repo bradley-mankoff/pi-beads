@@ -17,6 +17,59 @@ export const waitingDir = (agentDir) => join(agentDir, "bd-capture-waiting");
 
 export const museAddonDir = (agentDir) => join(agentDir, "npm", "node_modules", "@pipod", "pi-muse-subscription");
 
+// Whether a name is one of bd's environment settings at all: bd lets both the
+// BEADS_ and BD_ prefixes choose or affect its store (BEADS_DIR, BEADS_DB and
+// BD_DB, the BEADS_DOLT_SERVER_* server settings, and names bd adds over
+// time). One definition here serves capturing, clearing and replaying, so a
+// new store-choosing name is covered without a list to keep.
+const isBeadsEnvName = (name) => name.startsWith("BEADS_") || name.startsWith("BD_");
+
+// A password-shaped name is never written into a kept record, however long
+// the conversation waits to be saved: the record is a copy on disk, and a
+// password belongs in the environment or credential store it came from, not
+// duplicated beside a conversation. A retry that needs the password fails
+// and stays kept instead of being saved somewhere else.
+const isSecretBeadsEnvName = (name) => name.includes("PASSWORD") || name.includes("SECRET") || name.includes("TOKEN");
+
+const isRecordableBeadsEnvName = (name) => isBeadsEnvName(name) && !isSecretBeadsEnvName(name);
+
+// The Beads settings a session had when it captured its conversation, as a
+// plain object for the record: every BEADS_*/BD_* setting in the given
+// environment except password-shaped ones. The extension snapshots its own
+// environment at capture; the runner replays the snapshot later.
+export const captureBeadsEnv = (env) =>
+	Object.fromEntries(Object.entries(env).filter(([name, value]) => isRecordableBeadsEnvName(name) && typeof value === "string"));
+
+// The environment one model run sees: the runner's inherited environment with
+// every BEADS_*/BD_* setting cleared, then the settings recorded at capture
+// replayed, then BEADS_DIR set to the store `bd where` named at capture.
+// bd also chooses its store from BEADS_DOLT_SERVER_MODE and its port and
+// database names, BEADS_DB and BD_DB, and similar variables even when
+// BEADS_DIR is right, so clearing only BEADS_DIR would let the launching
+// session's settings point the run at another project's store (or nowhere)
+// while the conversation is still removed as saved. No recorded name outside
+// the two prefixes, and no password-shaped name, is replayed, whatever a
+// record holds. When no store was recorded and none stands in the project,
+// BEADS_DIR is cleared too and the run's folder is discovered as before.
+export const beadsEnvForRun = (env, beadsEnv, beadsDir) => {
+	const runEnv = { ...env };
+
+	for (const name of Object.keys(runEnv)) {
+		if (isBeadsEnvName(name)) {delete runEnv[name];}
+	}
+
+	if (beadsEnv !== null && typeof beadsEnv === "object" && !Array.isArray(beadsEnv)) {
+		for (const [name, value] of Object.entries(beadsEnv)) {
+			if (isRecordableBeadsEnvName(name) && typeof value === "string") {runEnv[name] = value;}
+		}
+	}
+
+	if (typeof beadsDir === "string" && beadsDir !== "") {runEnv.BEADS_DIR = beadsDir;}
+	else {delete runEnv.BEADS_DIR;}
+
+	return runEnv;
+};
+
 // Narrows a parsed JSON value to a stored credential object.
 const isCredentialObject = (value) => {
 	if (value === null || typeof value !== "object" || Array.isArray(value)) {return false;}
@@ -68,8 +121,18 @@ export const isWaitingRecord = (value) => {
 
 	// beadsDir is absent on records stored before captures began naming the
 	// Beads store `bd where` reported; the runner falls back to the
-	// project's own .beads folder for those.
+	// project's own .beads folder for those. beadsEnv is likewise absent on
+	// those records; when present it must be a plain object of strings (the
+	// runner filters its names again before replaying any of them).
 	if ("beadsDir" in value && value.beadsDir !== null && typeof value.beadsDir !== "string") {return false;}
+
+	if (
+		"beadsEnv" in value &&
+		value.beadsEnv !== null &&
+		(typeof value.beadsEnv !== "object" || Array.isArray(value.beadsEnv) || Object.values(value.beadsEnv).some((entry) => typeof entry !== "string"))
+	) {
+		return false;
+	}
 
 	return (
 		typeof value.capturedAt === "string" &&

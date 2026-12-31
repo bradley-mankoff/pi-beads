@@ -54,7 +54,7 @@ process.stdout.write(result?.message ? "told\\n" : "silent\\n");
 
 // One invocation of the stand-in pi command, as it recorded itself, including
 // the content of the conversation file its prompt named (null if unreadable).
-type RecordedRun = { args: Array<string>; beadsDir: string | null; conversation: string | null; contributor: string | null; cwd: string; model: string };
+type RecordedRun = { args: Array<string>; beadsDir: string | null; beadsEnv: Record<string, string>; conversation: string | null; contributor: string | null; cwd: string; model: string };
 
 type ShutdownHandler = (
 	event: { reason: "quit"; type: "session_shutdown" },
@@ -100,7 +100,8 @@ let conversation = null;
 if (conversationFile) {
   try { conversation = readFileSync(conversationFile, "utf8"); } catch { conversation = null; }
 }
-appendFileSync(process.env.FAKE_RECORD, JSON.stringify({ args, beadsDir: process.env.BEADS_DIR ?? null, conversation, contributor: process.env.PI_MUSE_SDK_CONTRIBUTOR ?? null, cwd: process.cwd(), model }) + "\\n");
+const beadsEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith("BEADS_") || name.startsWith("BD_")));
+appendFileSync(process.env.FAKE_RECORD, JSON.stringify({ args, beadsDir: process.env.BEADS_DIR ?? null, beadsEnv, conversation, contributor: process.env.PI_MUSE_SDK_CONTRIBUTOR ?? null, cwd: process.cwd(), model }) + "\\n");
 writeSync(1, "fake pi run: " + model + "\\n");
 if (process.env.FAKE_FAIL_LINE) {
   writeSync(2, process.env.FAKE_FAIL_LINE + "\\n\\n");
@@ -157,12 +158,16 @@ const isString = (value: unknown): value is string => typeof value === "string";
 const isRecordedRun = (value: unknown): value is RecordedRun => {
 	if (value === null || typeof value !== "object") {return false;}
 
-	if (!("args" in value) || !("beadsDir" in value) || !("conversation" in value) || !("contributor" in value) || !("cwd" in value) || !("model" in value)) {return false;}
+	if (!("args" in value) || !("beadsDir" in value) || !("beadsEnv" in value) || !("conversation" in value) || !("contributor" in value) || !("cwd" in value) || !("model" in value)) {return false;}
 
 	return (
 		Array.isArray(value.args) &&
 		value.args.every(isString) &&
 		(value.beadsDir === null || typeof value.beadsDir === "string") &&
+		value.beadsEnv !== null &&
+		typeof value.beadsEnv === "object" &&
+		!Array.isArray(value.beadsEnv) &&
+		Object.values(value.beadsEnv).every(isString) &&
 		(value.conversation === null || typeof value.conversation === "string") &&
 		(value.contributor === null || typeof value.contributor === "string") &&
 		typeof value.cwd === "string" &&
@@ -173,6 +178,7 @@ const isRecordedRun = (value: unknown): value is RecordedRun => {
 // The shape of the JSON record stored beside a kept conversation.
 type StoredRecord = {
 	beadsDir: string | null;
+	beadsEnv?: Record<string, string>;
 	capturedAt: string;
 	firstFailureAt: string | null;
 	lastError: string | null;
@@ -191,6 +197,11 @@ const isStoredRecord = (value: unknown): value is StoredRecord => {
 
 	return (
 		(value.beadsDir === null || typeof value.beadsDir === "string") &&
+		(!("beadsEnv" in value) ||
+			(value.beadsEnv !== null &&
+				typeof value.beadsEnv === "object" &&
+				!Array.isArray(value.beadsEnv) &&
+				Object.values(value.beadsEnv).every(isString))) &&
 		typeof value.capturedAt === "string" &&
 		(value.firstFailureAt === null || typeof value.firstFailureAt === "string") &&
 		(value.lastError === null || typeof value.lastError === "string") &&
@@ -284,7 +295,16 @@ const setup = (t: TestContext, options: { failModel: string; withAddon: boolean;
 
 	const savedEnv = new Map<string, string | undefined>();
 
-	for (const name of ["PI_CODING_AGENT_DIR", "PATH", "BEADS_DIR", "FAKE_RECORD", "FAKE_FAIL_MODEL", "FAKE_FAIL_ALL", "OPENCODE_API_KEY", "PI_MUSE_SDK_CONTRIBUTOR"]) {
+	for (const name of [
+		"PI_CODING_AGENT_DIR",
+		"PATH",
+		"FAKE_RECORD",
+		"FAKE_FAIL_MODEL",
+		"FAKE_FAIL_ALL",
+		"OPENCODE_API_KEY",
+		"PI_MUSE_SDK_CONTRIBUTOR",
+		...Object.keys(process.env).filter((name) => name.startsWith("BEADS_") || name.startsWith("BD_")),
+	]) {
 		savedEnv.set(name, process.env[name]);
 	}
 
@@ -297,11 +317,19 @@ const setup = (t: TestContext, options: { failModel: string; withAddon: boolean;
 	process.env.FAKE_FAIL_ALL = "0";
 	delete process.env.OPENCODE_API_KEY;
 	delete process.env.PI_MUSE_SDK_CONTRIBUTOR;
-	delete process.env.BEADS_DIR;
+
+	for (const name of Object.keys(process.env)) {
+		if (name.startsWith("BEADS_") || name.startsWith("BD_")) {delete process.env[name];}
+	}
+
 	// The command the extension launches is the pi it runs under: process.argv[1].
 	process.argv[1] = fakePiPath;
 
 	t.after(() => {
+		for (const name of Object.keys(process.env)) {
+			if (name.startsWith("BEADS_") || name.startsWith("BD_")) {delete process.env[name];}
+		}
+
 		for (const [name, value] of savedEnv) {
 			if (value === undefined) {delete process.env[name];}
 			else {process.env[name] = value;}
@@ -523,6 +551,7 @@ const seedWaiting = (
 	waitingDir: string,
 	options: {
 		beadsDir?: string | null;
+		beadsEnv?: Record<string, string>;
 		capturedAt?: string;
 		conversation: string;
 		firstFailureAt?: string | null;
@@ -530,6 +559,7 @@ const seedWaiting = (
 		lastTriedAt?: string | null;
 		name: string;
 		omitBeadsDir?: boolean;
+		omitBeadsEnv?: boolean;
 		projectFolder: string | null;
 		sessionFolder: string;
 	},
@@ -541,6 +571,7 @@ const seedWaiting = (
 
 	const record: StoredRecord = {
 		beadsDir: options.beadsDir ?? null,
+		beadsEnv: options.beadsEnv ?? {},
 		capturedAt: options.capturedAt ?? "2026-01-01T00:00:00.000Z",
 		firstFailureAt: options.firstFailureAt ?? null,
 		lastError: options.lastError ?? null,
@@ -550,7 +581,8 @@ const seedWaiting = (
 		why: "session end: quit",
 	};
 
-	const written = options.omitBeadsDir ? Object.fromEntries(Object.entries(record).filter(([key]) => key !== "beadsDir")) : record;
+	const omitted = new Set([...(options.omitBeadsDir ? ["beadsDir"] : []), ...(options.omitBeadsEnv ? ["beadsEnv"] : [])]);
+	const written = omitted.size === 0 ? record : Object.fromEntries(Object.entries(record).filter(([key]) => !omitted.has(key)));
 
 	writeFileSync(join(folder, "record.json"), JSON.stringify(written, null, 2) + "\n", { mode: 0o600 });
 };
@@ -802,11 +834,12 @@ void test("a conversation stored before records named their Beads store still ru
 		conversation: "CONV-LEGACYBEADS stored before records named their Beads store",
 		name: "legacybeads",
 		omitBeadsDir: true,
+		omitBeadsEnv: true,
 		projectFolder: projectDir,
 		sessionFolder: projectDir,
 	});
 
-	const { code } = await runRunner({ BEADS_DIR: otherBeadsDir, FAKE_FAIL_ALL: "0", FAKE_FAIL_MODEL: "" });
+	const { code } = await runRunner({ BEADS_DIR: otherBeadsDir, BEADS_DOLT_SERVER_PORT: "33917", FAKE_FAIL_ALL: "0", FAKE_FAIL_MODEL: "" });
 
 	assert.equal(code, 0);
 
@@ -814,6 +847,115 @@ void test("a conversation stored before records named their Beads store still ru
 
 	assert.equal(records.length, 1);
 	assert.equal(records[0].beadsDir, ownBeadsDir, "the model run was pointed at the project's own Beads store, not the launching session's");
+	assert.deepEqual(records[0].beadsEnv, { BEADS_DIR: ownBeadsDir }, "no Beads setting from the launching session reached the model run of a record stored before settings were recorded");
+	assert.deepEqual(waitingFolders(waitingDir), [], "the kept conversation was removed after its successful run");
+});
+
+void test("a runner launched with another project's Dolt server settings still runs its model with only the settings captured for that conversation", async (t) => {
+	const { projectDir, recordPath, root, runRunner, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	const ownBeadsDir = join(projectDir, ".beads");
+	const otherBeadsDir = join(root, "other-project", ".beads");
+
+	mkdirSync(ownBeadsDir, { recursive: true });
+	mkdirSync(otherBeadsDir, { recursive: true });
+	seedWaiting(waitingDir, {
+		beadsDir: ownBeadsDir,
+		beadsEnv: { BEADS_DOLT_SERVER_DATABASE: "own-db" },
+		conversation: "CONV-OWNDOLT a waiting conversation for this project",
+		name: "owndolt",
+		projectFolder: projectDir,
+		sessionFolder: projectDir,
+	});
+
+	const { code } = await runRunner({
+		BEADS_DB: otherBeadsDir,
+		BEADS_DIR: otherBeadsDir,
+		BEADS_DOLT_SERVER_DATABASE: "ax",
+		BEADS_DOLT_SERVER_MODE: "1",
+		BEADS_DOLT_SERVER_PORT: "33917",
+		FAKE_FAIL_ALL: "0",
+		FAKE_FAIL_MODEL: "",
+	});
+
+	assert.equal(code, 0);
+
+	const records = readRecords(recordPath);
+
+	assert.equal(records.length, 1);
+	assert.deepEqual(
+		records[0].beadsEnv,
+		{ BEADS_DIR: ownBeadsDir, BEADS_DOLT_SERVER_DATABASE: "own-db" },
+		"only the settings recorded at capture reached the model run, over the launching session's",
+	);
+	assert.deepEqual(waitingFolders(waitingDir), [], "the kept conversation was removed after its successful run");
+});
+
+void test("a conversation captured with Dolt server settings is retried with those settings by a later launch without them, and no password is recorded", async (t) => {
+	const { agentDir, projectDir, recordPath, runRunner, shutdown, waitingDir } = setup(t, {
+		failModel: "",
+		withAddon: true,
+		withOpenCodeGo: true,
+	});
+
+	mkdirSync(join(projectDir, ".beads"), { recursive: true });
+
+	// The capturing session reaches its store through a Dolt server, as bd's
+	// own docs describe with exported server variables, and carries a server
+	// password. The first tries fail, so the conversation waits.
+	process.env.BEADS_DOLT_PASSWORD = "capture-password-not-recorded";
+	process.env.BEADS_DOLT_SERVER_DATABASE = "bx";
+	process.env.BEADS_DOLT_SERVER_MODE = "1";
+	process.env.BEADS_DOLT_SERVER_PORT = "33918";
+	process.env.FAKE_FAIL_ALL = "1";
+
+	try {
+		await shutdown(longConversation, true);
+	} finally {
+		delete process.env.BEADS_DOLT_PASSWORD;
+		delete process.env.BEADS_DOLT_SERVER_DATABASE;
+		delete process.env.BEADS_DOLT_SERVER_MODE;
+		delete process.env.BEADS_DOLT_SERVER_PORT;
+	}
+
+	await waitUntil("the captured conversation is waiting with its failure recorded", () => {
+		const folders = waitingFolders(waitingDir);
+
+		return (
+			folders.length === 1 &&
+			tryReadRecords(recordPath).length === 2 &&
+			readWaitingRecord(waitingDir, folders[0]).lastTriedAt !== null &&
+			!existsSync(join(agentDir, "bd-capture-runner.lock"))
+		);
+	});
+
+	const folders = waitingFolders(waitingDir);
+	const stored = readWaitingRecord(waitingDir, folders[0]);
+	const capturedEnv = { BEADS_DOLT_SERVER_DATABASE: "bx", BEADS_DOLT_SERVER_MODE: "1", BEADS_DOLT_SERVER_PORT: "33918" };
+	const recordText = readFileSync(join(waitingDir, folders[0], "record.json"), "utf8");
+
+	assert.deepEqual(stored.beadsEnv, capturedEnv, "the record holds the store-choosing settings the capturing session had");
+	assert.equal(recordText.includes("capture-password-not-recorded"), false, "the record holds no password value");
+	assert.equal(recordText.includes("BEADS_DOLT_PASSWORD"), false, "the record names no password variable");
+
+	const firstRecords = readRecords(recordPath);
+	const expectedRunEnv = { ...capturedEnv, BEADS_DIR: stored.beadsDir };
+
+	assert.deepEqual(firstRecords[0].beadsEnv, expectedRunEnv, "the first tries ran with the captured settings and no password");
+	assert.deepEqual(firstRecords[1].beadsEnv, expectedRunEnv, "the backup try ran with the captured settings and no password");
+
+	process.env.FAKE_FAIL_ALL = "0";
+
+	const { code } = await runRunner({ FAKE_FAIL_ALL: "0", FAKE_FAIL_MODEL: "" }, RUNNER_PATH, {
+		removeEnv: ["BEADS_DOLT_PASSWORD", "BEADS_DOLT_SERVER_DATABASE", "BEADS_DOLT_SERVER_MODE", "BEADS_DOLT_SERVER_PORT"],
+	});
+
+	assert.equal(code, 0);
+
+	const records = readRecords(recordPath);
+
+	assert.equal(records.length, 3, "the later launch tried the conversation again");
+	assert.deepEqual(records[2].beadsEnv, expectedRunEnv, "the later launch ran its model with the captured server settings although they were not exported");
 	assert.deepEqual(waitingFolders(waitingDir), [], "the kept conversation was removed after its successful run");
 });
 

@@ -9,7 +9,8 @@
  * the conversation (user and assistant text, and tool errors) and stores it, readable
  * by the person only, in bd-capture-waiting/ in pi's agent folder, with one JSON
  * record beside it: the session's folder, the project's main folder, the Beads
- * store `bd where` named, why it was captured and when. Only once the
+ * store `bd where` named, the BEADS_* and BD_* settings that session had (never a
+ * password), why it was captured and when. Only once the
  * conversation is stored is that part of the session marked as captured;
  * when storing fails, nothing is marked, so the next
  * capture takes that part again. It then launches the runner
@@ -51,7 +52,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
-import { hasAnyCaptureModel, loadKeptConversations, waitingDir } from "../bd-capture-shared.mjs";
+import { captureBeadsEnv, hasAnyCaptureModel, loadKeptConversations, waitingDir } from "../bd-capture-shared.mjs";
 import type { WaitingRecord } from "../bd-capture-shared.mjs";
 
 // The models that read a conversation, in the order they are tried: Muse Ember 1.1
@@ -108,9 +109,10 @@ const render = (messages: Array<AgentMessage>): string => {
 // Where a session's lessons belong: the Beads store the first line of
 // `bd where` names, which may come from a BEADS_DIR the session exported
 // rather than a .beads folder in its tree, and the project's main folder,
-// that store's parent. Null outside a Beads repo. The store is recorded
-// with the conversation, so a later runner (whose own BEADS_DIR may name
-// another project, or none) still saves in the right memories.
+// that store's parent. Null outside a Beads repo. The store, and the
+// BEADS_* and BD_* settings that produced it, are recorded with the conversation,
+// so a later runner (whose own settings may name another project, or none)
+// still saves in the right memories.
 const beadsLocation = (cwd: string): Promise<{ beadsDir: string; mainFolder: string } | null> =>
 	new Promise((resolve) => {
 		execFile("bd", ["where"], { cwd, timeout: 3000 }, (err, stdout) => {
@@ -155,7 +157,14 @@ const removeQuietly = (path: string): void => {
 // the person only, ready for the runner. The folder appears whole (written in a
 // staging folder, then renamed), so the runner never sees a half-stored
 // conversation. True only once the kept folder stands complete.
-const storeConversation = (cwd: string, mainFolder: string, beadsDir: string, why: string, transcript: string): boolean => {
+const storeConversation = (
+	cwd: string,
+	mainFolder: string,
+	beadsDir: string,
+	beadsEnv: Record<string, string>,
+	why: string,
+	transcript: string,
+): boolean => {
 	const root = waitingDir(getAgentDir());
 	const id = randomUUID();
 	const staging = join(root, `.staging-${id}`);
@@ -163,6 +172,7 @@ const storeConversation = (cwd: string, mainFolder: string, beadsDir: string, wh
 
 	const record: WaitingRecord = {
 		beadsDir,
+		beadsEnv,
 		capturedAt,
 		firstFailureAt: null,
 		lastError: null,
@@ -375,7 +385,7 @@ const capture = async (cwd: string, messages: Array<AgentMessage>, why: string):
 
 	if (!hasAnyCaptureModel(getAgentDir())) {return "failed";}
 
-	if (!storeConversation(cwd, location.mainFolder, location.beadsDir, why, transcript)) {return "failed";}
+	if (!storeConversation(cwd, location.mainFolder, location.beadsDir, captureBeadsEnv(process.env), why, transcript)) {return "failed";}
 
 	launchRunner(cwd, why);
 
