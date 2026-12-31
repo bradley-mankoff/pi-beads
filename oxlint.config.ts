@@ -30,10 +30,12 @@ export default defineConfig({
     {
       files: ['bd-capture-shared.mjs', 'runner/bd-capture-runner.mjs'],
       rules: {
-        // Plain JS has no type predicates for the rule's guard exception to see; every typeof in
-        // those files sits inside an is* guard (isString, isWaitingRecord, isAuthFile) parsing
-        // JSON at the boundary, which is what the exception exists for. Both are plain JS so
-        // the runner starts from node_modules too, where node refuses type stripping.
+        // Plain JS has no type predicates for the rule's guard exception to see, and the typeof
+        // uses in those files narrow untyped values rather than sitting only in is* guards parsing
+        // JSON (isString, isWaitingRecord, isAuthFile): captureBeadsEnv, beadsEnvForRun and
+        // beadsSecretValues check environment entries, holderIsRunner and runBdCheck check
+        // child-process output, and capturedBeadsDir checks a record's beadsDir. Both files are
+        // plain JS so the runner starts from node_modules too, where node refuses type stripping.
         'anti-slop/no-runtime-typeof': 'off',
       },
     },
