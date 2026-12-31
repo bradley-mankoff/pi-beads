@@ -16,7 +16,8 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "lint": "oxlint"
+    "lint": "oxlint",
+    "test": "node --test tests/*.test.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*"

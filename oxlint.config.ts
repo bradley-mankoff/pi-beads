@@ -26,4 +26,18 @@ export default defineConfig({
     'anti-slop/require-readable-spacing': 'error',
     'anti-slop/require-safety-comment-for-type-assertion': 'error',
   },
+  overrides: [
+    {
+      files: ['bd-capture-shared.mjs', 'runner/bd-capture-runner.mjs'],
+      rules: {
+        // Plain JS has no type predicates for the rule's guard exception to see, and the typeof
+        // uses in those files narrow untyped values rather than sitting only in is* guards parsing
+        // JSON (isString, isWaitingRecord, isAuthFile): captureBeadsEnv, beadsEnvForRun and
+        // beadsSecretValues check environment entries, holderIsRunner and runBdCheck check
+        // child-process output, and capturedBeadsDir checks a record's beadsDir. Both files are
+        // plain JS so the runner starts from node_modules too, where node refuses type stripping.
+        'anti-slop/no-runtime-typeof': 'off',
+      },
+    },
+  ],
 });
