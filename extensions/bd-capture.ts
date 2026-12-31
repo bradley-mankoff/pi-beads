@@ -26,6 +26,17 @@
  * nor the Muse add-on is present it stores nothing and starts nothing, so
  * conversations cannot pile up that nothing can read.
  *
+ * At a session's first prompt, in any folder, it also warns when a kept
+ * conversation's first failed try is more than a day old: one hidden message
+ * naming since when the failures began, how many conversations have waited that
+ * long, the last error recorded and the log's path, asking the agent to pass it
+ * to the agent that looks after this add-on and to tell the person only when the
+ * repair needs him, such as signing in again. At most one agent a day is told
+ * for each agent folder, claimed in bd-capture-warned-at there, so of dozens of
+ * panes opening in a day only the first hears of it. A conversation merely
+ * queued, however long, never counts, and where neither model can be reached
+ * nothing warns.
+ *
  * Once the repo holds more than 15 memories, the same run also merges duplicates,
  * rewrites superseded entries and forgets stale ones (an idea taken from OpenClaw's
  * "dreaming"), listing each change with its reason and old text in the log so any of it
@@ -34,12 +45,12 @@
  */
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
-import { hasAnyCaptureModel, waitingDir } from "../bd-capture-shared.mjs";
+import { hasAnyCaptureModel, loadKeptConversations, waitingDir } from "../bd-capture-shared.mjs";
 import type { WaitingRecord } from "../bd-capture-shared.mjs";
 
 // The models that read a conversation, in the order they are tried: Muse Ember 1.1
@@ -52,6 +63,14 @@ const MIN_CHARS = 1500;
 
 // Long sessions keep their end, where the conclusions usually are.
 const MAX_CHARS = 150_000;
+
+// A kept conversation counts towards the warning only once its first failed
+// try is older than this; one merely queued, however long, never counts.
+const STALE_FAILURE_MS = 24 * 60 * 60 * 1000;
+
+// At most one agent is told in this long for each agent folder, however many
+// sessions open in that time.
+const WARNING_EVERY_MS = 24 * 60 * 60 * 1000;
 
 // Session messages through pi's own types: a session message entry's message is pi's
 // AgentMessage, and the transcript below is its user, assistant and tool-result members.
@@ -119,11 +138,11 @@ const noteCaptureFailure = (cwd: string, why: string, message: string): void => 
 	appendToCaptureLog(`\n== ${new Date().toISOString()} ${cwd} (${why}) capture failed: ${clean}\n`);
 };
 
-const removeFolderQuietly = (folder: string): void => {
+const removeQuietly = (path: string): void => {
 	try {
-		rmSync(folder, { force: true, recursive: true });
+		rmSync(path, { force: true, recursive: true });
 	} catch {
-		// Removing a half-stored conversation is best effort.
+		// Removing a half-stored conversation or a claim file is best effort.
 	}
 };
 
@@ -159,7 +178,7 @@ const storeConversation = (cwd: string, mainFolder: string, why: string, transcr
 
 		return true;
 	} catch (error) {
-		removeFolderQuietly(staging);
+		removeQuietly(staging);
 		noteCaptureFailure(cwd, why, error instanceof Error ? error.message : String(error));
 
 		return false;
@@ -193,6 +212,145 @@ const launchRunner = (cwd: string, why: string): void => {
 	} catch (error) {
 		failToStart(error instanceof Error ? error.message : String(error));
 	}
+};
+
+// The waiting conversations whose first failed try is more than a day old:
+// the ones the daily warning counts. A conversation merely queued, however
+// long, never counts, because it has not failed yet; one whose record cannot
+// be read does not count either (the runner names it in the log). What counts
+// as a kept conversation is the shared reading's one answer, in
+// bd-capture-shared.mjs, so the warning and the runner never disagree.
+const staleFailures = (agentDir: string, nowMs: number): Array<WaitingRecord> =>
+	loadKeptConversations(agentDir).kept.flatMap(({ record }) => {
+		if (record.firstFailureAt === null) {return [];}
+
+		const firstFailureMs = Date.parse(record.firstFailureAt);
+
+		return Number.isNaN(firstFailureMs) || nowMs - firstFailureMs <= STALE_FAILURE_MS ? [] : [record];
+	});
+
+const warningMarkerPath = (agentDir: string): string => join(agentDir, "bd-capture-warned-at");
+
+const readWarningMarker = (markerPath: string): string | null => {
+	try {
+		return readFileSync(markerPath, "utf8").trim();
+	} catch {
+		return null;
+	}
+};
+
+// Claims the once-a-day warning slot for this agent folder, so of two sessions
+// starting at once only one agent is told. The claim is the marker file itself,
+// linked into place from a private temporary file holding the time: link
+// creates it atomically or not at all, as the runner's lock does. A marker
+// older than the interval is taken over by renaming it aside first, and put
+// back if it turns out to be a newer claim than the one read.
+const claimWarning = (agentDir: string, nowMs: number): boolean => {
+	const markerPath = warningMarkerPath(agentDir);
+	const temporary = `${markerPath}.tmp-${process.pid}-${randomUUID()}`;
+	const stalePath = `${markerPath}.stale-${process.pid}-${randomUUID()}`;
+
+	try {
+		writeFileSync(temporary, `${new Date(nowMs).toISOString()}\n`, { mode: 0o600 });
+	} catch {
+		// The claim cannot be written (a full disk, say): no warning is sent
+		// rather than warn twice.
+		return false;
+	}
+
+	for (let attempt = 0; attempt < 3; attempt++) {
+		try {
+			linkSync(temporary, markerPath);
+			removeQuietly(temporary);
+
+			return true;
+		} catch {
+			// The marker is taken, or cannot be written: the marker decides.
+		}
+
+		const owner = readWarningMarker(markerPath);
+		const ownerMs = owner === null ? Number.NaN : Date.parse(owner);
+
+		if (!Number.isNaN(ownerMs) && nowMs - ownerMs < WARNING_EVERY_MS) {
+			removeQuietly(temporary);
+
+			return false;
+		}
+
+		try {
+			renameSync(markerPath, stalePath);
+		} catch {
+			continue;
+		}
+
+		if (readWarningMarker(stalePath) !== owner) {
+			try {
+				linkSync(stalePath, markerPath);
+			} catch {
+				// The slot is taken again already; that holder decides next.
+			}
+
+			removeQuietly(stalePath);
+
+			continue;
+		}
+
+		try {
+			linkSync(temporary, markerPath);
+			removeQuietly(temporary);
+			removeQuietly(stalePath);
+
+			return true;
+		} catch {
+			removeQuietly(stalePath);
+		}
+	}
+
+	removeQuietly(temporary);
+
+	return false;
+};
+
+// The hidden warning a session's first prompt carries when lessons have been
+// failing for a full day, or undefined while nothing has waited that long (or
+// an agent was already told today). It names since when they have been failing,
+// how many conversations have waited a full day, the last error recorded for
+// one of them and the log's path, and asks the agent to pass it on.
+const dailyWarning = (): string | undefined => {
+	const agentDir = getAgentDir();
+
+	if (!hasAnyCaptureModel(agentDir)) {return undefined;}
+
+	const nowMs = Date.now();
+	const stale = staleFailures(agentDir, nowMs);
+
+	if (stale.length === 0) {return undefined;}
+
+	if (!claimWarning(agentDir, nowMs)) {return undefined;}
+
+	const since =
+		stale
+			.flatMap((record) => (record.firstFailureAt === null ? [] : [record.firstFailureAt]))
+			.sort()[0] ?? "";
+
+	let lastError: string | null = null;
+	let newestTriedAt = "";
+
+	for (const record of stale) {
+		if (record.lastError === null) {continue;}
+
+		const triedAt = record.lastTriedAt ?? "";
+
+		if (lastError === null || triedAt >= newestTriedAt) {
+			lastError = record.lastError;
+			newestTriedAt = triedAt;
+		}
+	}
+
+	const waiting = stale.length === 1 ? "1 conversation has waited more than a day" : `${stale.length} conversations have waited more than a day`;
+	const errorText = lastError === null ? "none was recorded" : lastError.replaceAll(/\s*\n\s*/g, " ");
+
+	return `Saving lessons with bd-capture has been failing: ${waiting}, and the first failure was at ${since}. The last error recorded is: ${errorText}. The log is at ${captureLogPath()}. Please pass this on to the agent that looks after the pi-beads add-on, so the saving can be repaired. Tell the person only when the repair needs him, such as signing in again.`;
 };
 
 // What a caller needs to know about a capture: the conversation was stored for
@@ -242,6 +400,20 @@ const uncaptured = (branch: Array<SessionEntry>): Array<AgentMessage> => {
 };
 
 export default function bdCapture(pi: ExtensionAPI): void {
+	// At the session's first prompt, in any folder, warn once a day when a kept
+	// conversation's first failure is more than a day old, as bd-prime warns
+	// with the workflow text: a hidden message the agent passes on.
+	let warningChecked = false;
+
+	pi.on("before_agent_start", async (event, _ctx) => {
+		if (warningChecked || event.messageType !== "user") {return;}
+
+		warningChecked = true;
+
+		const warning = dailyWarning();
+
+		if (warning) {return { message: { content: warning, customType: "bd-capture-warning", display: false } };}
+	});
 	// A later session opening in any folder is the retry: launch the runner so
 	// conversations a failed run left waiting are tried again.
 	pi.on("session_start", async (_event, ctx) => {

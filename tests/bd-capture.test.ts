@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import bdCapture from "../extensions/bd-capture.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -26,6 +26,31 @@ const MUSE_ADDON_FOLDER = "npm/node_modules/@pipod/pi-muse-subscription";
 const RUNNER_PATH = fileURLToPath(new URL("../runner/bd-capture-runner.mjs", import.meta.url));
 
 const SHARED_PATH = fileURLToPath(new URL("../bd-capture-shared.mjs", import.meta.url));
+
+const EXTENSION_PATH = fileURLToPath(new URL("../extensions/bd-capture.ts", import.meta.url));
+
+// One session as a whole process, for the starting-at-once test: it loads the
+// extension, marks itself ready, waits for the go file, then takes its first
+// prompt and reports whether a warning came with it. Two of these released
+// together are two sessions starting at once in a way one process cannot:
+// each claims the marker without the other pausing it.
+const warningDriverSource = `import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import bdCapture from "${pathToFileURL(EXTENSION_PATH).href}";
+const handlers = new Map();
+bdCapture({
+	appendEntry: () => undefined,
+	on: (event, handler) => {
+		handlers.set(event, handler);
+
+		return () => undefined;
+	},
+});
+writeFileSync(join(process.env.READY_DIR, String(process.pid)), "");
+while (!existsSync(process.env.GO_FILE)) {}
+const result = await handlers.get("before_agent_start")({ messageType: "user", type: "before_agent_start" }, { cwd: process.cwd(), sessionManager: { getBranch: () => [] } });
+process.stdout.write(result?.message ? "told\\n" : "silent\\n");
+`;
 
 // One invocation of the stand-in pi command, as it recorded itself, including
 // the content of the conversation file its prompt named (null if unreadable).
@@ -43,13 +68,23 @@ type BeforeCompactHandler = (
 	ctx: { cwd: string; sessionManager: { getBranch: () => Array<unknown> } },
 ) => Promise<void>;
 
-type AnyHandler = BeforeCompactHandler | SessionStartHandler | ShutdownHandler;
+// The hidden message a first prompt can carry, as the extension returns it.
+type WarningMessage = { content: string; customType: string; display: boolean };
+
+type BeforeAgentStartHandler = (
+	event: { messageType: string; type: "before_agent_start" },
+	ctx: { cwd: string; sessionManager: { getBranch: () => Array<unknown> } },
+) => Promise<{ message: WarningMessage } | undefined>;
+
+type AnyHandler = BeforeAgentStartHandler | BeforeCompactHandler | SessionStartHandler | ShutdownHandler;
 
 const isShutdownHandler = (handler: AnyHandler): handler is ShutdownHandler => typeof handler === "function";
 
 const isSessionStartHandler = (handler: AnyHandler): handler is SessionStartHandler => typeof handler === "function";
 
 const isBeforeCompactHandler = (handler: AnyHandler): handler is BeforeCompactHandler => typeof handler === "function";
+
+const isBeforeAgentStartHandler = (handler: AnyHandler): handler is BeforeAgentStartHandler => typeof handler === "function";
 
 const fakePiSource = `import { spawn } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
@@ -167,14 +202,17 @@ type Setup = {
 	agentDir: string;
 	appends: Array<{ customType: string; through: string | null }>;
 	beforeCompact: (conversation: string, withBeads: boolean) => Promise<void>;
+	firstPrompt: (cwd: string) => Promise<WarningMessage | undefined>;
 	logPath: string;
 	projectDir: string;
 	recordPath: string;
 	root: string;
 	runRunner: (extraEnv: Record<string, string>, runnerPath?: string) => Promise<{ code: number | null; elapsedMs: number }>;
+	sameSessionPrompts: (cwd: string) => Promise<Array<WarningMessage | undefined>>;
 	sessionStart: (cwd: string) => Promise<void>;
 	shutdown: (conversation: string, withBeads: boolean) => Promise<void>;
 	waitingDir: string;
+	warningMarkerPath: string;
 };
 
 const messageBranch = (conversation: string): Array<unknown> => [
@@ -186,6 +224,20 @@ const messageBranch = (conversation: string): Array<unknown> => [
 		type: "message",
 	},
 ];
+
+// The message one loaded extension brings to a prompt in cwd, if any.
+const warningFrom = async (sessionHandlers: Map<string, AnyHandler>, cwd: string): Promise<WarningMessage | undefined> => {
+	const handler = sessionHandlers.get("before_agent_start");
+
+	assert.ok(handler && isBeforeAgentStartHandler(handler), "extension registers a before_agent_start handler");
+
+	const result = await handler(
+		{ messageType: "user", type: "before_agent_start" },
+		{ cwd, sessionManager: { getBranch: () => [] } },
+	);
+
+	return result?.message;
+};
 
 const setup = (t: TestContext, options: { failModel: string; withAddon: boolean; withOpenCodeGo: boolean }): Setup => {
 	const root = mkdtempSync(join(tmpdir(), "bd-capture-test-"));
@@ -237,24 +289,33 @@ const setup = (t: TestContext, options: { failModel: string; withAddon: boolean;
 		rmSync(root, { force: true, recursive: true });
 	});
 
-	const handlers = new Map<string, AnyHandler>();
 	const appends: Array<{ customType: string; through: string | null }> = [];
 
-	const fakePi: FakePi = {
-		appendEntry: (customType: string, data: { through?: string }) => {
-			appends.push({ customType, through: data.through ?? null });
+	// One loaded extension, as one pi session holds it. Loading it again makes
+	// another session in the same agent folder, for the warning's once-a-day rule.
+	const loadSession = (): Map<string, AnyHandler> => {
+		const sessionHandlers = new Map<string, AnyHandler>();
 
-			return undefined;
-		},
-		on: (event: string, handler: AnyHandler) => {
-			handlers.set(event, handler);
+		const fakePi: FakePi = {
+			appendEntry: (customType: string, data: { through?: string }) => {
+				appends.push({ customType, through: data.through ?? null });
 
-			return () => undefined;
-		},
+				return undefined;
+			},
+			on: (event: string, handler: AnyHandler) => {
+				sessionHandlers.set(event, handler);
+
+				return () => undefined;
+			},
+		};
+
+		assert.ok(isExtensionAPI(fakePi), "fake provides the ExtensionAPI members bd-capture uses");
+		bdCapture(fakePi);
+
+		return sessionHandlers;
 	};
 
-	assert.ok(isExtensionAPI(fakePi), "fake provides the ExtensionAPI members bd-capture uses");
-	bdCapture(fakePi);
+	const handlers = loadSession();
 
 	const shutdown = async (conversation: string, withBeads: boolean): Promise<void> => {
 		if (withBeads) {
@@ -306,6 +367,14 @@ const setup = (t: TestContext, options: { failModel: string; withAddon: boolean;
 		);
 	};
 
+	const firstPrompt = async (cwd: string): Promise<WarningMessage | undefined> => warningFrom(loadSession(), cwd);
+
+	const sameSessionPrompts = async (cwd: string): Promise<Array<WarningMessage | undefined>> => {
+		const sessionHandlers = loadSession();
+
+		return [await warningFrom(sessionHandlers, cwd), await warningFrom(sessionHandlers, cwd)];
+	};
+
 	const runRunner = async (extraEnv: Record<string, string>, runnerPath: string = RUNNER_PATH): Promise<{ code: number | null; elapsedMs: number }> => {
 		const startedAt = Date.now();
 
@@ -338,14 +407,17 @@ const setup = (t: TestContext, options: { failModel: string; withAddon: boolean;
 		agentDir,
 		appends,
 		beforeCompact,
+		firstPrompt,
 		logPath: join(agentDir, "bd-capture.log"),
 		projectDir,
 		recordPath,
 		root,
 		runRunner,
+		sameSessionPrompts,
 		sessionStart,
 		shutdown,
 		waitingDir,
+		warningMarkerPath: join(agentDir, "bd-capture-warned-at"),
 	};
 };
 
@@ -410,6 +482,8 @@ const readWaitingRecord = (waitingDir: string, folder: string): StoredRecord => 
 
 	return value;
 };
+
+const hoursAgo = (hours: number): string => new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
 
 // Writes one kept conversation exactly as the extension store writes it, so the
 // runner tests can seed the waiting folder through the runner's own seam.
@@ -895,4 +969,202 @@ void test("the runner starts nothing when neither sign-in is present", async (t)
 	const record = readWaitingRecord(waitingDir, "noprov");
 
 	assert.equal(record.lastTriedAt, null, "the kept conversation was not tried");
+});
+
+void test("a first failure 25 hours old brings one hidden warning with the first prompt, in any folder, naming when it began, how many wait, the last error and the log, and asking for it to be passed on", async (t) => {
+	const { logPath, projectDir, root, sameSessionPrompts, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	const oldestFailure = hoursAgo(30);
+	const newerFailure = hoursAgo(25);
+
+	seedWaiting(waitingDir, {
+		conversation: "CONV-OLDEST failed longest ago and still waits",
+		firstFailureAt: oldestFailure,
+		lastError: "older error text from the oldest conversation",
+		lastTriedAt: hoursAgo(3),
+		name: "oldest",
+		projectFolder: projectDir,
+		sessionFolder: projectDir,
+	});
+	seedWaiting(waitingDir, {
+		conversation: "CONV-NEWER failed a day ago and still waits",
+		firstFailureAt: newerFailure,
+		lastError: "newest error text from the most recent try",
+		lastTriedAt: hoursAgo(1),
+		name: "newer",
+		projectFolder: projectDir,
+		sessionFolder: projectDir,
+	});
+	seedWaiting(waitingDir, { capturedAt: hoursAgo(48), conversation: "CONV-QUEUED queued two days ago and never tried", name: "queued", projectFolder: projectDir, sessionFolder: projectDir });
+
+	const elsewhere = join(root, "elsewhere");
+
+	mkdirSync(elsewhere, { recursive: true });
+
+	const [first, second] = await sameSessionPrompts(elsewhere);
+
+	assert.ok(first, "the first prompt of the session carries the warning");
+	assert.equal(first.display, false, "the warning is hidden");
+	assert.equal(first.customType, "bd-capture-warning");
+	assert.ok(first.content.includes(oldestFailure), "the warning names since when the failures began");
+	assert.ok(first.content.includes("2 conversations have waited more than a day"), "the warning names how many conversations have waited a full day");
+	assert.ok(first.content.includes("newest error text from the most recent try"), "the warning names the last error recorded");
+	assert.ok(first.content.includes(logPath), "the warning names the log's path");
+	assert.ok(first.content.includes("agent that looks after the pi-beads add-on"), "the warning asks for it to be passed to the agent that looks after the pi-beads add-on");
+	assert.ok(first.content.includes("only when the repair needs him"), "the warning asks for the person to be told only when the repair needs him");
+	assert.ok(first.content.includes("signing in again"), "the warning gives signing in again as such a repair");
+	assert.equal(second, undefined, "a later prompt in the same session carries no second warning");
+});
+
+void test("no warning when the first failure is 23 hours old, and no warning is spent on it", async (t) => {
+	const { firstPrompt, projectDir, waitingDir, warningMarkerPath } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	seedWaiting(waitingDir, {
+		conversation: "CONV-RECENT failed less than a day ago",
+		firstFailureAt: hoursAgo(23),
+		lastError: "recent failure error text",
+		lastTriedAt: hoursAgo(1),
+		name: "recent",
+		projectFolder: projectDir,
+		sessionFolder: projectDir,
+	});
+
+	assert.equal(await firstPrompt(projectDir), undefined, "a shorter outage stays silent");
+	assert.equal(existsSync(warningMarkerPath), false, "no once-a-day warning was spent on a failure under a day old");
+});
+
+void test("no warning for a conversation queued two days ago that has never failed", async (t) => {
+	const { firstPrompt, projectDir, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	seedWaiting(waitingDir, { capturedAt: hoursAgo(48), conversation: "CONV-QUEUEDONLY queued two days ago, never tried", name: "queuedonly", projectFolder: projectDir, sessionFolder: projectDir });
+
+	assert.equal(await firstPrompt(projectDir), undefined, "a merely queued conversation never counts");
+});
+
+void test("a second session within 24 hours of a warning gets none, and one after 24 hours does", async (t) => {
+	const { firstPrompt, projectDir, waitingDir, warningMarkerPath } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	seedWaiting(waitingDir, {
+		conversation: "CONV-STALE first failed a day ago",
+		firstFailureAt: hoursAgo(25),
+		lastError: "stale failure error text",
+		lastTriedAt: hoursAgo(2),
+		name: "stale",
+		projectFolder: projectDir,
+		sessionFolder: projectDir,
+	});
+
+	const firstWarning = await firstPrompt(projectDir);
+
+	assert.ok(firstWarning?.content.includes("1 conversation has waited more than a day"), "the first session is told, naming the one waiting conversation");
+	assert.equal(await firstPrompt(projectDir), undefined, "a second session within 24 hours is not told");
+
+	writeFileSync(warningMarkerPath, `${hoursAgo(25)}\n`);
+
+	assert.ok(await firstPrompt(projectDir), "a session after 24 hours is told again");
+	assert.equal(await firstPrompt(projectDir), undefined, "that warning starts another quiet day");
+});
+
+void test("of two sessions starting at once only one is told, round after round, with no marker and with an expired marker", async (t) => {
+	const { projectDir, root, waitingDir, warningMarkerPath } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+
+	seedWaiting(waitingDir, {
+		conversation: "CONV-RACE first failed a day ago as two sessions open",
+		firstFailureAt: hoursAgo(25),
+		lastError: "racing failure error text",
+		lastTriedAt: hoursAgo(2),
+		name: "race",
+		projectFolder: projectDir,
+		sessionFolder: projectDir,
+	});
+
+	const driverPath = join(root, "warning-driver.mjs");
+
+	writeFileSync(driverPath, warningDriverSource);
+
+	// Each round releases two whole processes at the same moment, so a claim
+	// that reads the marker and only then writes it lets both through while
+	// this one, linking the marker into place, lets one. Twelve rounds a
+	// scenario: a read-then-write claim would have to win every race by luck.
+	const ROUNDS = 12;
+
+	for (const [label, expired] of [["missing marker", false], ["expired marker", true]] as const) {
+		for (let round = 0; round < ROUNDS; round++) {
+			if (expired) {
+				writeFileSync(warningMarkerPath, `${hoursAgo(25)}\n`);
+			} else {
+				rmSync(warningMarkerPath, { force: true });
+			}
+
+			const roundDir = join(root, `race-${round}-${expired ? "expired" : "missing"}`);
+			const readyDir = join(roundDir, "ready");
+			const goFile = join(roundDir, "go");
+
+			mkdirSync(readyDir, { recursive: true });
+
+			const launch = (): Promise<{ code: number | null; err: string; out: string }> => {
+				const child = spawn(process.execPath, [driverPath], {
+					cwd: projectDir,
+					env: { ...process.env, GO_FILE: goFile, READY_DIR: readyDir },
+					stdio: ["ignore", "pipe", "pipe"],
+				});
+
+				let out = "";
+				let err = "";
+
+				child.stdout.on("data", (chunk: Buffer) => {
+					out += chunk.toString();
+				});
+				child.stderr.on("data", (chunk: Buffer) => {
+					err += chunk.toString();
+				});
+
+				return new Promise((resolve) => {
+					child.on("close", (code) => resolve({ code, err, out }));
+					child.on("error", () => resolve({ code: null, err, out }));
+				});
+			};
+
+			const first = launch();
+			const second = launch();
+
+			const deadline = Date.now() + 15_000;
+
+			while (readdirSync(readyDir).length < 2 && Date.now() < deadline) {
+				await sleep(5);
+			}
+
+			assert.equal(readdirSync(readyDir).length, 2, `${label} round ${round}: both sessions loaded and ready`);
+			writeFileSync(goFile, "");
+
+			const results = await Promise.all([first, second]);
+
+			for (const result of results) {
+				assert.equal(result.code, 0, `${label} round ${round}: session driver ran cleanly (${result.err})`);
+			}
+
+			const told = results.filter((result) => result.out.trim() === "told").length;
+			const silent = results.filter((result) => result.out.trim() === "silent").length;
+
+			assert.equal(told, 1, `${label} round ${round}: exactly one of the two sessions starting at once was told`);
+			assert.equal(silent, 1, `${label} round ${round}: the other session was told nothing`);
+		}
+	}
+});
+
+void test("no warning on a Mac with neither sign-in, even with a stale failure waiting", async (t) => {
+	const { firstPrompt, projectDir, waitingDir, warningMarkerPath } = setup(t, { failModel: "", withAddon: false, withOpenCodeGo: false });
+
+	seedWaiting(waitingDir, {
+		conversation: "CONV-NOSIGNIN first failed a day ago with nothing able to read it",
+		firstFailureAt: hoursAgo(25),
+		lastError: "unsigninable failure error text",
+		lastTriedAt: hoursAgo(2),
+		name: "nosignin",
+		projectFolder: projectDir,
+		sessionFolder: projectDir,
+	});
+
+	assert.equal(await firstPrompt(projectDir), undefined, "nothing can ever be saved here, so nobody is warned");
+	assert.equal(existsSync(warningMarkerPath), false, "no warning was spent");
 });

@@ -10,7 +10,7 @@
  * folder, readable by the person only. It holds conversation.md (the rendered
  * conversation) and record.json (the WaitingRecord below).
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 export const waitingDir = (agentDir) => join(agentDir, "bd-capture-waiting");
@@ -75,4 +75,62 @@ export const isWaitingRecord = (value) => {
 		typeof value.sessionFolder === "string" &&
 		typeof value.why === "string"
 	);
+};
+
+// Whether a path is a folder, false when it cannot be read as one.
+export const isDirectory = (path) => {
+	try {
+		return statSync(path).isDirectory();
+	} catch {
+		return false;
+	}
+};
+
+// Every kept conversation in the waiting folder whose record can be read, and
+// the folders that could not be read listed apart in skipped, in the order
+// the waiting folder lists them. A kept conversation is a folder holding its
+// conversation and a record isWaitingRecord accepts; dot-prefixed staging
+// folders are not kept conversations, and a plain file among them is neither
+// kept nor skipped. Callers decide their own order and what to do with the
+// skipped folders: the runner sorts and names them in the log, and the
+// extension's warning only counts the kept ones old enough.
+export const loadKeptConversations = (agentDir) => {
+	const root = waitingDir(agentDir);
+	let names;
+
+	try {
+		names = readdirSync(root);
+	} catch {
+		return { kept: [], skipped: [] };
+	}
+
+	const kept = [];
+	const skipped = [];
+
+	for (const name of names) {
+		if (name.startsWith(".")) {continue;}
+
+		const folder = join(root, name);
+
+		if (!isDirectory(folder)) {continue;}
+
+		if (!existsSync(join(folder, "conversation.md"))) {
+			skipped.push(folder);
+
+			continue;
+		}
+
+		try {
+			const value = JSON.parse(readFileSync(join(folder, "record.json"), "utf8"));
+
+			if (isWaitingRecord(value)) {kept.push({ folder, record: value });}
+			else {skipped.push(folder);}
+		} catch {
+			// A conversation whose record cannot be read is left in place for
+			// its owner: nobody guesses at a folder they cannot read whole.
+			skipped.push(folder);
+		}
+	}
+
+	return { kept, skipped };
 };

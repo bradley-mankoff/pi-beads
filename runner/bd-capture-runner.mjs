@@ -29,7 +29,7 @@ import { spawn } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { hasAnyCaptureModel, hasOpenCodeGoSignIn, isWaitingRecord, museAddonDir, waitingDir } from "../bd-capture-shared.mjs";
+import { hasAnyCaptureModel, hasOpenCodeGoSignIn, isDirectory, loadKeptConversations, museAddonDir, waitingDir } from "../bd-capture-shared.mjs";
 
 // A run that has not ended within this limit is stopped and counts as failed.
 const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000;
@@ -101,14 +101,6 @@ const removeFolder = (folder) => {
 		rmSync(folder, { force: true, recursive: true });
 	} catch {
 		// Removing a kept conversation is best effort: a later launch retries it.
-	}
-};
-
-const isDirectory = (path) => {
-	try {
-		return statSync(path).isDirectory();
-	} catch {
-		return false;
 	}
 };
 
@@ -277,48 +269,16 @@ const cleanupStaleStaging = (agentDir, logPath) => {
 	}
 };
 
+// The kept conversations in the order this runner works through them: the
+// shared reading of the waiting folder, sorted never-tried first, then the
+// one tried longest ago. The skipped folders come back beside them for main
+// to name in the log, once a launch.
 const loadKept = (agentDir) => {
-	const root = waitingDir(agentDir);
-	let names;
+	const loaded = loadKeptConversations(agentDir);
 
-	try {
-		names = readdirSync(root);
-	} catch {
-		return { kept: [], skipped: [] };
-	}
+	loaded.kept.sort(compareKept);
 
-	const kept = [];
-	const skipped = [];
-
-	for (const name of names) {
-		if (name.startsWith(".")) {continue;}
-
-		const folder = join(root, name);
-
-		if (!isDirectory(folder)) {continue;}
-
-		if (!existsSync(join(folder, "conversation.md"))) {
-			skipped.push(folder);
-
-			continue;
-		}
-
-		try {
-			const value = JSON.parse(readFileSync(join(folder, "record.json"), "utf8"));
-
-			if (isWaitingRecord(value)) {kept.push({ folder, record: value });}
-			else {skipped.push(folder);}
-		} catch {
-			// A conversation whose record cannot be read is left in place for
-			// its owner: the runner never guesses at the folder a run should
-			// work in, and main names the skipped folder in the log.
-			skipped.push(folder);
-		}
-	}
-
-	kept.sort(compareKept);
-
-	return { kept, skipped };
+	return loaded;
 };
 
 // Whether the sign-in or add-on behind one model is present right now. A

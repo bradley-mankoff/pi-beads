@@ -27,3 +27,10 @@ export declare const hasOpenCodeGoSignIn: (agentDir: string) => boolean;
 export declare const hasAnyCaptureModel: (agentDir: string) => boolean;
 
 export declare const isWaitingRecord: (value: unknown) => value is WaitingRecord;
+
+// One kept conversation whose record could be read: its folder and its record.
+export type KeptConversation = { folder: string; record: WaitingRecord };
+
+export declare const isDirectory: (path: string) => boolean;
+
+export declare const loadKeptConversations: (agentDir: string) => { kept: Array<KeptConversation>; skipped: Array<string> };
