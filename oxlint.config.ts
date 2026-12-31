@@ -26,4 +26,16 @@ export default defineConfig({
     'anti-slop/require-readable-spacing': 'error',
     'anti-slop/require-safety-comment-for-type-assertion': 'error',
   },
+  overrides: [
+    {
+      files: ['bd-capture-shared.mjs', 'runner/bd-capture-runner.mjs'],
+      rules: {
+        // Plain JS has no type predicates for the rule's guard exception to see; every typeof in
+        // those files sits inside an is* guard (isString, isWaitingRecord, isAuthFile) parsing
+        // JSON at the boundary, which is what the exception exists for. Both are plain JS so
+        // the runner starts from node_modules too, where node refuses type stripping.
+        'anti-slop/no-runtime-typeof': 'off',
+      },
+    },
+  ],
 });
