@@ -7,11 +7,16 @@
  * When the session ends (quit, a signal from a closed pane, /new, /resume) and before
  * compaction summarises older messages away, it writes the not-yet-captured part of
  * the conversation (user and assistant text, and tool errors) to a temporary folder and
- * starts a detached pi run on Muse Spark at high that saves only lasting lessons, or
- * nothing. The folder is removed when that run ends. It never delays the session: the run
- * happens in the background, and its output goes to bd-capture.log in pi's agent folder
- * for review. A marker entry in the session records how far capture has got, so compaction
- * and shutdown do not save the same part twice. Outside a Beads repo it does nothing.
+ * starts a detached pi run on Muse Ember 1.1 at high on OpenCode Go that saves only
+ * lasting lessons, or nothing. When that run fails (any nonzero exit), the same model
+ * through the person's own Muse sign-in reads the same conversation instead, loading
+ * the Muse add-on from pi's agent folder; where that add-on is not installed there is
+ * no backup run. The backup passes no training setting of its own, so the add-on uses
+ * the one saved in the person's Muse settings. The folder is removed when the runs
+ * end. It never delays the session: the runs happen in the background, and each run's
+ * output goes to bd-capture.log in pi's agent folder for review. A marker entry in the
+ * session records how far capture has got, so compaction and shutdown do not save the
+ * same part twice. Outside a Beads repo it does nothing.
  *
  * Once the repo holds more than TIDY_AT memories, the same run also merges duplicates,
  * rewrites superseded entries and forgets stale ones (an idea taken from OpenClaw's
@@ -26,7 +31,14 @@ import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 
-const MODEL = "opencode-go/muse-spark-1.3-contributor:high";
+// The models that read a conversation, in the order they are tried: Muse Ember 1.1
+// at high on OpenCode Go first, then the same model through the person's Muse
+// sign-in. These names stay in this file, because the Factory's privacy page links here.
+const MODELS = ["opencode-go/muse-ember-1.1:high", "muse-sdk/muse-ember-1.1:high"];
+
+// The Muse add-on the backup loads explicitly, since -ne leaves installed
+// extensions (and so this provider) out. No backup runs where it is not installed.
+const museAddonDir = (): string => join(getAgentDir(), "npm", "node_modules", "@pipod", "pi-muse-subscription");
 
 // Below this much conversation there is nothing a model run could find.
 const MIN_CHARS = 1500;
@@ -177,14 +189,31 @@ const launch = async (cwd: string, messages: Array<AgentMessage>, why: string): 
 		appendFileSync(logPath, `\n== ${new Date().toISOString()} ${cwd} (${why}, ${transcript.length} chars)\n`);
 		log = openSync(logPath, "a");
 		// The same pi that runs this session, with no extensions (so no capture of the
-		// capture) and only the tools bd needs.
-		const args = [process.argv[1], "-ne", "-ns", "-p", "--no-session", "--model", MODEL, "--tools", "bash,read", prompt(file, why)];
+		// capture) and only the tools bd needs. The backup adds -e for the Muse add-on,
+		// and no training setting: the add-on then uses the person's saved Muse choice.
+		// The shell starts the backup only where the add-on folder exists.
+		const [primaryModel, backupModel] = MODELS;
 
-		// A detached /bin/sh runs the pi command and then removes the folder, so the folder is
-		// gone when the run ends even if this session has already quit. The folder and
-		// the pi command go in as positional parameters ("$@"), never interpolated into
-		// the script, so the prompt text needs no shell quoting.
-		const child = spawn("/bin/sh", ["-c", 'folder=$1; shift; "$@"; /bin/rm -rf -- "$folder"', "sh", folder, process.execPath, ...args], { cwd, detached: true, stdio: ["ignore", log, log] });
+		// A detached /bin/sh runs the first pi command, runs the backup only when the
+		// first exits nonzero (its exit code says whether it worked), and then removes
+		// the folder, so the folder is gone when the runs end even if this session has
+		// already quit. Everything the commands need goes in as positional parameters
+		// and is shifted into named variables, never interpolated into the script, so
+		// the prompt text needs no shell quoting. Each run's output goes to the same log.
+		const script = [
+			"folder=$1; shift",
+			"addon=$1; shift",
+			"node=$1; shift",
+			"pi=$1; shift",
+			"primary=$1; shift",
+			"backup=$1; shift",
+			"prompt=$1; shift",
+			'run_pi() { model=$1; shift; "$node" "$pi" "$@" -ne -ns -p --no-session --model "$model" --tools bash,read "$prompt"; }',
+			'run_pi "$primary" || { if [ -d "$addon" ]; then run_pi "$backup" -e "$addon"; fi; }',
+			'/bin/rm -rf -- "$folder"',
+		].join("\n");
+
+		const child = spawn("/bin/sh", ["-c", script, "sh", folder, museAddonDir(), process.execPath, process.argv[1], primaryModel, backupModel, prompt(file, why)], { cwd, detached: true, stdio: ["ignore", log, log] });
 
 		// spawn() reports a failure to start (a full process table, say) as an "error"
 		// event on a later tick, not as a throw, so the run is settled by the child's
