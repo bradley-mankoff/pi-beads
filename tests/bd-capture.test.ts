@@ -143,7 +143,7 @@ if (conversation !== null && conversation.includes("__ignore_term__")) {
 if (conversation !== null && conversation.includes("__leave_child__")) {
   // A detached command inheriting this process's output and outliving it:
   // the runner must not wait for it once this process has exited.
-  const leaver = spawn("sleep", ["120"], { detached: true, stdio: "inherit" });
+  const leaver = spawn("sleep", ["600"], { detached: true, stdio: "inherit" });
   leaver.unref();
   appendFileSync(process.env.FAKE_CHILD_PIDS, leaver.pid + "\\n");
 }
@@ -721,10 +721,10 @@ void test("runs Muse Ember on OpenCode Go first and starts no backup when that r
 });
 
 void test("gives the same conversation to the Muse backup, with the Muse add-on and no training setting, when the first run exits 1", async (t) => {
-	const { addonDir, logPath, recordPath, shutdown, waitingDir } = setup(t, { failModel: PRIMARY_MODEL, withAddon: true, withOpenCodeGo: true });
+	const { agentDir, addonDir, logPath, recordPath, shutdown, waitingDir } = setup(t, { failModel: PRIMARY_MODEL, withAddon: true, withOpenCodeGo: true });
 
 	await shutdown(longConversation, true);
-	await waitUntil("kept conversation was removed after the backup run", () => waitingFolders(waitingDir).length === 0 && tryReadRecords(recordPath).length >= 2);
+	await waitUntil("kept conversation was removed after the backup run", () => waitingFolders(waitingDir).length === 0 && tryReadRecords(recordPath).length >= 2 && isRunnerFinished(agentDir));
 
 	const records = readRecords(recordPath);
 
@@ -752,13 +752,13 @@ void test("gives the same conversation to the Muse backup, with the Muse add-on 
 });
 
 void test("starts no backup when there is no Muse add-on and keeps the conversation waiting when the first run exits 1", async (t) => {
-	const { recordPath, shutdown, waitingDir } = setup(t, { failModel: PRIMARY_MODEL, withAddon: false, withOpenCodeGo: true });
+	const { agentDir, recordPath, shutdown, waitingDir } = setup(t, { failModel: PRIMARY_MODEL, withAddon: false, withOpenCodeGo: true });
 
 	await shutdown(longConversation, true);
 	await waitUntil("the failed conversation is waiting with its failure recorded", () => {
 		const folders = waitingFolders(waitingDir);
 
-		return folders.length === 1 && tryReadRecords(recordPath).length === 1 && readWaitingRecord(waitingDir, folders[0]).lastTriedAt !== null;
+		return folders.length === 1 && tryReadRecords(recordPath).length === 1 && readWaitingRecord(waitingDir, folders[0]).lastTriedAt !== null && isRunnerFinished(agentDir);
 	});
 
 	const records = readRecords(recordPath);
@@ -771,14 +771,14 @@ void test("starts no backup when there is no Muse add-on and keeps the conversat
 });
 
 void test("after a run on both models fails the conversation stays waiting, readable by the person only, with its failure recorded", async (t) => {
-	const { projectDir, recordPath, shutdown, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+	const { agentDir, projectDir, recordPath, shutdown, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
 
 	process.env.FAKE_FAIL_ALL = "1";
 	await shutdown(longConversation, true);
 	await waitUntil("the failed conversation is waiting with its failure recorded", () => {
 		const folders = waitingFolders(waitingDir);
 
-		return folders.length === 1 && tryReadRecords(recordPath).length === 2 && readWaitingRecord(waitingDir, folders[0]).lastTriedAt !== null;
+		return folders.length === 1 && tryReadRecords(recordPath).length === 2 && readWaitingRecord(waitingDir, folders[0]).lastTriedAt !== null && isRunnerFinished(agentDir);
 	});
 
 	const records = readRecords(recordPath);
@@ -844,7 +844,7 @@ void test("opening a later session in any folder tries again, and a success remo
 
 	mkdirSync(elsewhere, { recursive: true });
 	await sessionStart(elsewhere);
-	await waitUntil("the retry removed the kept conversation after a successful run", () => waitingFolders(waitingDir).length === 0 && tryReadRecords(recordPath).length === 3);
+	await waitUntil("the retry removed the kept conversation after a successful run", () => waitingFolders(waitingDir).length === 0 && tryReadRecords(recordPath).length === 3 && isRunnerFinished(agentDir));
 
 	const records = readRecords(recordPath);
 
@@ -1344,12 +1344,12 @@ void test("starts no run in a folder without Beads", async (t) => {
 });
 
 void test("marks the session as captured before compaction only once its conversation is stored", async (t) => {
-	const { appends, beforeCompact, recordPath, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
+	const { agentDir, appends, beforeCompact, recordPath, waitingDir } = setup(t, { failModel: "", withAddon: true, withOpenCodeGo: true });
 
 	await beforeCompact(longConversation, true);
 
 	assert.deepEqual(appends, [{ customType: "bd-capture", through: "m1" }]);
-	await waitUntil("the stored conversation was removed after its successful run", () => waitingFolders(waitingDir).length === 0 && existsSync(recordPath));
+	await waitUntil("the stored conversation was removed after its successful run", () => waitingFolders(waitingDir).length === 0 && existsSync(recordPath) && isRunnerFinished(agentDir));
 });
 
 void test("marks nothing before compaction when storing the conversation fails", async (t) => {
@@ -2037,13 +2037,7 @@ void test("of two sessions starting at once only one is told, round after round,
 			const first = launch();
 			const second = launch();
 
-			const deadline = Date.now() + 60_000;
-
-			while (readdirSync(readyDir).length < 2 && Date.now() < deadline) {
-				await sleep(5);
-			}
-
-			assert.equal(readdirSync(readyDir).length, 2, `${label} round ${round}: both sessions loaded and ready`);
+			await waitUntil(`${label} round ${round}: both sessions loaded and ready`, () => readdirSync(readyDir).length === 2);
 			writeFileSync(goFile, "");
 
 			const results = await Promise.all([first, second]);
